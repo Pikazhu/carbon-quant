@@ -291,7 +291,54 @@
             </div>
           </div>
         </div>
+      </section>
 
+      <section class="editorial-sec" id="v2HkRadarSection">
+        <div class="sec-head">
+          <div>
+            <h2 class="sec-h2">港股通指数调整与季度调权雷达（一年 4 期 · 含 T+2 与机会成本对比）</h2>
+            <p class="sec-sub" id="v2HkRadarSub">追踪恒生科技 (30→50 扩编与 8% 上限重置)、恒生指数、港股通互联网/科技与半年度港股通纳调；2–3月及8–9月无中证重叠时直接与全天候 O6 同台竞价。</p>
+          </div>
+          <div class="inline-controls">
+            <button type="button" class="btn-ghost" onclick="loadV2HkConnectRadar(true)">刷新港股通雷达</button>
+          </div>
+        </div>
+
+        <div id="v2HkOverlapBanner" style="margin-bottom:14px;"></div>
+        <div class="metric-strip" id="v2HkQuarterStrip" style="margin-bottom:14px;"></div>
+
+        <div class="paper-sheet">
+          <h3 class="block-h3" style="margin-bottom:8px;">港股通季检候选与 8% 上限重置监控</h3>
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>操作建议与仓位 (200万)</th>
+                  <th>港股标的与现价</th>
+                  <th>全站统一评分 (含T+2)</th>
+                  <th>买卖窗口与限价</th>
+                  <th>净期望超额与区间</th>
+                  <th>量化依据与上位策略对比</th>
+                </tr>
+              </thead>
+              <tbody id="v2HkCandidatesBody">
+                <tr><td colspan="6">正在加载港股通季检与调权雷达...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div id="v2HkAvoidBox" style="margin-top:12px;"></div>
+
+        <details class="clean-details" style="margin-top:12px;">
+          <summary>展开查看：为什么不提前 20 天埋伏？港股通埋伏天数、分段买入与两波段买回实证对比（扣 92bp 双边费 + O6 机会成本 + T+2 锁金）</summary>
+          <div class="details-body" id="v2HkTimingStudyBody">
+            正在读取 23 期港股通季检实证对比数据...
+          </div>
+        </details>
+      </section>
+
+      <section class="editorial-sec">
         <details class="clean-details">
           <summary>展开查看：多策略科学评分卡、样本外命中率与中证官方公告</summary>
           <div class="details-body">

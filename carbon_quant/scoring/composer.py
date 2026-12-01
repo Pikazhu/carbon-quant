@@ -177,20 +177,20 @@ DEFAULT_STRATEGY_SCORECARD: Dict[str, Dict[str, Any]] = {
     },
     "hstech_weight_cap": {
         "strategy_id": "hstech_weight_cap",
-        "display_name": "恒生科技季度8%上限调权策略 (港股通·一年4期)",
-        "scientific_score": 64.0,
+        "display_name": "港股通恒生科技季检新进与8%调权策略 (一年4期·含T+2)",
+        "scientific_score": 68.5,
         "recommended_weight": 0.05,
-        "empirical_expected_ret_pct": 1.80,
-        "empirical_excess_ret_pct": 1.45,
-        "empirical_win_rate_pct": 65.0,
-        "empirical_worst_period_pct": -3.80,
-        "empirical_hold_days": 5.0,
-        "t_stat": 1.46,
-        "dsr_prob": 0.62,
-        "sample_size": 85,
+        "empirical_expected_ret_pct": 3.10,
+        "empirical_excess_ret_pct": 2.16,
+        "empirical_win_rate_pct": 66.7,
+        "empirical_worst_period_pct": -5.50,
+        "empirical_hold_days": 8.0,
+        "t_stat": 1.89,
+        "dsr_prob": 0.72,
+        "sample_size": 38,
         "status": "VALIDATED_SATELLITE",
-        "best_params": {"action_mode": "weight_up", "entry_mode": "E-5", "min_delta_weight": 0.010},
-        "oos_metrics": {"quarters": 17, "regime": "2020-2026 ($37.1B Passive AUM)"},
+        "best_params": {"action_mode": "add_and_weight_up", "entry_mode": "Ann+1_open", "exit_mode": "E-1_Thu", "min_delta_weight": 0.005},
+        "oos_metrics": {"quarters": 23, "regime": "2021-2026 (~2680亿被动AUM · 已扣92bp双边成本+T+2占资)"},
     },
     "pead_earnings_drift": {
         "strategy_id": "pead_earnings_drift",
@@ -892,17 +892,30 @@ class MultiStrategyComposer:
                     }
                 )
 
+            is_hk_mkt = (primary.market in ("HK", "HK_CONNECT")) or (primary.strategy_id == "hstech_weight_cap") or str(code).upper().endswith(".HK")
+
             # ── Strictly Monotonic Unified 15d Equivalent Score (AGENTS.md Sec 2.1, no >20d kink) ──
             EVENT_WINDOW_STRATEGIES = {
                 "csi_index_rebalance",
                 "csi1000_rebalance_flow",
                 "star50_chinext_rebal",
                 "index_weight_adjust",
-                "hstech_weight_cap",
                 "pv_rebalance_ml",
             }
             sp_days = primary.sell_plan.expected_holding_days if primary.sell_plan else 0
-            if primary.strategy_id in EVENT_WINDOW_STRATEGIES:
+            if is_hk_mkt:
+                hk_hold = float(prim_extra.get("canonical_hk_hold_days") or sp_days or 7.0)
+                # Charge mandatory +2 trading days of T+2 A-share settlement cash lockup!
+                hold_days = max(10.0, hk_hold + 2.0)
+                ev_breakdown.append(
+                    {
+                        "key": "hk_connect_t2",
+                        "label": "港股通92bp费率与T+2占资折算",
+                        "delta_pct": 0.0,
+                        "detail": f"预期超额已净扣约92bp港股通双边税费/换汇/滑点；统一评分按 {hk_hold:g}+2(T+2)={hk_hold+2:g} 占资交易日折算",
+                    }
+                )
+            elif primary.strategy_id in EVENT_WINDOW_STRATEGIES:
                 hold_days = 15.0
             else:
                 hold_days = max(10.0, float(prim_meta.get("empirical_hold_days") or sp_days or 15.0))
@@ -986,9 +999,10 @@ class MultiStrategyComposer:
             prev_c_eff = float(prev_c_c or cur_px_eff or 0.0)
             max_chase_pct = round(min(4.5, max(1.2, total_ev_pct * 0.65)), 1)
             buy_limit_px = round(prev_c_eff * (1.0 + max_chase_pct / 100.0), 2) if prev_c_eff > 0 else round(cur_px_eff * 1.02, 2)
+            ccy = "HK$" if is_hk_mkt else "¥"
             gap_rule_txt = (
-                f"建议最高买入限价 ¥{buy_limit_px:.2f}（较昨收最多高开 +{max_chase_pct:.1f}%）；"
-                f"若早盘高开超过限价或直接涨停切勿追高（每多高开1%评分下调约2分）"
+                f"建议最高买入限价 {ccy}{buy_limit_px:.2f}（较昨收最多高开 +{max_chase_pct:.1f}%）；"
+                f"若早盘高开超过限价或{'大幅高开' if is_hk_mkt else '直接涨停'}切勿追高（每多高开1%评分下调约2分）"
                 if buy_limit_px > 0
                 else ""
             )

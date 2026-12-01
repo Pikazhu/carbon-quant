@@ -11,9 +11,9 @@ from carbon_quant.config import get_settings
 from carbon_quant.data import get_data_hub
 from carbon_quant.explorer import get_explorer_engine
 from carbon_quant.llm import get_llm_driver
-from carbon_quant.monitor import get_portfolio_order_engine
+from carbon_quant.monitor import get_index_weight_monitor, get_portfolio_order_engine
 from carbon_quant.scoring import get_composer
-from carbon_quant.strategies import CSIRebalanceStrategy, get_u3_midsmall_strategy
+from carbon_quant.strategies import CSIRebalanceStrategy, HSTECHWeightCapStrategy, get_u3_midsmall_strategy
 from carbon_quant.universes import get_index_registry
 
 LIVE_SESSIONS = frozenset({"TRADING_AM", "LUNCH_BREAK", "TRADING_PM"})
@@ -562,6 +562,7 @@ def warm_all_web_snapshots(
     _run_step("portfolio_performance", lambda: build_portfolio_performance_snapshot(cache, force_refresh=force_refresh, allow_swr=False))
     _run_step("u3_dashboard_top5", lambda: build_u3_default_dashboard_snapshot(cache, force_refresh=force_refresh, allow_swr=False, recompute_u3=False))
     _run_step("overview", lambda: build_overview_snapshot(cache, force_refresh=force_refresh, allow_swr=False))
+    _run_step("hk_connect_radar", lambda: build_hk_connect_radar_snapshot(cache, force_refresh=force_refresh, allow_swr=False))
     _run_step("accuracy_ensemble", lambda: build_accuracy_snapshot(cache, model_type="ensemble", force_refresh=False, allow_swr=False))
     _run_step("data_freshness", lambda: build_data_freshness_snapshot(cache, force_refresh=force_refresh, allow_swr=False))
     _run_step("explorer_campaigns", lambda: build_explorer_campaigns_snapshot(cache, force_refresh=force_refresh, allow_swr=False))
@@ -571,3 +572,241 @@ def warm_all_web_snapshots(
         "total_ms": round((time.perf_counter() - t_all) * 1000.0, 1),
         "steps": results,
     }
+
+
+def build_hk_connect_radar_snapshot(
+    snap_cache: Optional[StaticSnapshotCache] = None,
+    force_refresh: bool = False,
+    allow_swr: bool = True,
+) -> Dict[str, Any]:
+    cache = snap_cache or get_snapshot_cache()
+    hub = get_data_hub()
+    t_ctx = hub.resolve_action_trading_context()
+    action_iso = str(t_ctx["target_action_date"])
+    tag = f"v1|{action_iso}|{session_bucket(t_ctx)}"
+
+    def _build() -> Dict[str, Any]:
+        reg = get_index_registry()
+        mon = get_index_weight_monitor()
+        radar = mon.get_weight_adjustment_radar(
+            market_scope="HK_CONNECT",
+            force_refresh=force_refresh,
+            allow_network=False,
+        )
+        csi_cyc = reg.get_active_or_next_cycle(action_iso)
+        ann_str = str(csi_cyc.get("announce_date") or action_iso)[:10]
+        e0_str = str(csi_cyc.get("rebalance_close_date") or action_iso)[:10]
+        ambush_start_str = hub.shift_trading_days(ann_str, -15)
+
+        hs_sched = reg.get_index_next_rebalance("HSTECH", ref_date=action_iso, hub=hub)
+        hs_e0 = str(hs_sched["rebalance_close_date"])[:10]
+        hs_e1_thu = hub.get_prev_trading_day(hs_e0, include_self=False)
+        hs_t2_unlock = hub.shift_trading_days(hs_e0, 2)
+
+        in_csi_campaign = ambush_start_str <= action_iso <= e0_str
+        hk_conflicts_with_ashare = (ambush_start_str <= hs_e0 <= e0_str) or (ambush_start_str <= hs_t2_unlock <= e0_str)
+
+        # Competing upper-tier / hurdle strategy
+        if in_csi_campaign or hk_conflicts_with_ashare:
+            competing_id = "csi_index_rebalance"
+            competing_label = f"沪深300/中证500调仓 {csi_cyc.get('cycle_id', '')}（同窗上位策略）"
+            hurdle_score = 78.0
+            try:
+                cached_recs = get_composer().get_recommendations_cached(
+                    selection_mode="active_champion",
+                    enable_companion_strategies=True,
+                    enable_llm_semantic_top_n=0,
+                    top_k=28,
+                    target_indices=("000300", "000905"),
+                    force_refresh=False,
+                )
+                csi_scores = [
+                    float(r.get("final_score") or 0.0)
+                    for r in (cached_recs.get("recommendations") or [])
+                    if r.get("strategy_id") == "csi_index_rebalance" and "BUY" in str(r.get("direction", ""))
+                ]
+                if csi_scores:
+                    hurdle_score = round(min(csi_scores[:4]), 1)
+            except Exception:
+                pass
+        else:
+            competing_id = "u3_midsmall_multifactor"
+            competing_label = "全天候中小盘多因子 (O6 · Top-5)"
+            hurdle_score = 65.7
+            try:
+                u3_dash = get_u3_midsmall_strategy().load_cached_dashboard()
+                pool = (u3_dash or {}).get("holdings") or (u3_dash or {}).get("ranked_pool_35") or []
+                if pool:
+                    hurdle_score = round(float(pool[min(4, len(pool) - 1)].get("score_100") or 65.7), 1)
+            except Exception:
+                pass
+
+        # Active HK Connect signals scored via canonical unified formula with (hold + 2) T+2 penalty
+        comp = get_composer()
+        sc_meta = comp.get_strategy_scorecard().get("hstech_weight_cap") or {}
+        sci_sc = float(sc_meta.get("scientific_score") or 68.5)
+        cred = 0.45 + 0.55 * min(1.0, max(0.0, sci_sc / 100.0))
+
+        sigs = HSTECHWeightCapStrategy(hub).generate_signals(as_of_date=action_iso, top_n=10)
+        buy_cands = [s for s in sigs if s.direction == "BUY"]
+        candidates: list[Dict[str, Any]] = []
+        for s in sigs:
+            ex = s.extra or {}
+            hk_hold = int(ex.get("canonical_hk_hold_days") or (s.sell_plan.expected_holding_days if s.sell_plan else 7))
+            occ_days = hk_hold + 2
+            hold_eff = max(10.0, float(occ_days))
+            ev_pct = round(float(s.expected_return_pct), 2)
+            ev_15d = round(ev_pct * (15.0 / hold_eff), 3)
+            final_sc = round(max(12.0, min(98.0, 54.0 + ev_15d * 8.2 * cred)), 1)
+            beats_o6 = (s.direction == "BUY") and (final_sc >= hurdle_score + 0.5) and (not hk_conflicts_with_ashare)
+            tgt_w = 12.5 if (beats_o6 and len(buy_cands) >= 2) else (20.0 if beats_o6 else 0.0)
+            p_exit = str(s.sell_plan.target_exit_date if s.sell_plan else hs_e1_thu)[:10]
+            lim_px = float(ex.get("suggested_buy_limit_price") or (round(s.current_price * 1.02, 2) if s.current_price > 0 else 0.0))
+            candidates.append(
+                {
+                    "code": s.code,
+                    "name": s.name,
+                    "market": "HK_CONNECT",
+                    "index_code": s.index_code,
+                    "event_type": s.event_type,
+                    "direction": s.direction,
+                    "beats_hurdle": beats_o6,
+                    "action_label": f"建议配置 {tgt_w:g}%" if beats_o6 else ("观察待低吸" if s.direction == "WATCH" else "让位A股上位策略"),
+                    "risk_tier_code": "HIGH_BETA_AGGRESSIVE",
+                    "risk_tier_badge": "⚡ 高弹性·高波动",
+                    "target_weight_pct": tgt_w,
+                    "ref_amount_200w_wan": round(tgt_w * 2.0, 1),
+                    "final_score": final_sc,
+                    "current_price": round(float(s.current_price or 0.0), 2),
+                    "suggested_buy_limit_price": lim_px,
+                    "est_weight_delta_pct": round(float(s.est_weight_delta_pct or 0.0), 2),
+                    "net_passive_flow_yi": round(float(s.net_passive_flow_yi or 0.0), 1),
+                    "entry_window": s.entry_window,
+                    "planned_exit_date": p_exit,
+                    "occupied_days_label": f"{hk_hold}+2={occ_days} 交易日 (含T+2)",
+                    "expected_return_pct": ev_pct,
+                    "return_interval_label": str(ex.get("return_interval_label") or "-5.5% ~ +12.5% (80%区间)"),
+                    "win_rate_pct": round(float(ex.get("empirical_win_rate_pct") or 66.7), 1),
+                    "plain_reason": s.rationale,
+                    "staged_or_rebuy_guidance": str(ex.get("staged_or_rebuy_guidance") or ""),
+                    "post_ann_excess_pct": ex.get("post_ann_excess_pct"),
+                    "pullback_from_peak_pct": ex.get("pullback_from_peak_pct"),
+                }
+            )
+
+        rec_cnt = sum(1 for c in candidates if c["beats_hurdle"])
+        if hk_conflicts_with_ashare:
+            verdict_banner = (
+                f"当前处于 {csi_cyc.get('cycle_id', '')} 中证调仓重叠期（上位策略评分门槛 {hurdle_score:.1f} 分），"
+                f"恒生科技 {hs_sched.get('cycle_id', '')} 调权若 {hs_e0} 卖出要到 {hs_t2_unlock} (T+2) 才能解锁买 A 股，故优先让位给更高赔率的 A 股半年度大调；下一次无重叠独立窗（3月/9月）跑赢 O6 将自动推送首页买入。"
+            )
+        elif rec_cnt > 0:
+            verdict_banner = (
+                f"当前为无中证调仓重叠的独立窗口，共 {rec_cnt} 只港股通标的在扣除 92bp 双边费与 +2 日 T+2 占资后综合评分跑赢全天候 O6 门槛 ({hurdle_score:.1f} 分)，已自动同步首页推荐单。"
+            )
+        else:
+            verdict_banner = (
+                f"当前虽无中证调仓重叠（对比基准：{competing_label} 门槛 {hurdle_score:.1f} 分），但实证扣除约 92bp 港股通双边摩擦及卖出 T+2 锁金占资后，暂无港股通候选得分跑赢 A 股主策略，资金留在 A 股收益更高（仅做跟踪观察）。"
+            )
+
+        four_quarters = [
+            {"quarter": "Q4 季检 (2月公告→3月首周五)", "overlap": False, "overlap_badge": "独立空窗·无CSI重叠", "competing": "仅对比全天候 O6 (~65.7分)", "rule_note": "同时叠加港股通半年度全面纳调；无上位策略遮挡，跑赢 O6 即推荐"},
+            {"quarter": "Q1 季检 (5月中公告→6月首周五)", "overlap": True, "overlap_badge": "与中证6月大调重叠", "competing": "对比沪深300调仓 (~78+分)", "rule_note": "卖出港股通触发 T+2 锁金，须严防卡住中证黄金加仓窗口"},
+            {"quarter": "Q2 季检 (8月中公告→9月首周五)", "overlap": False, "overlap_badge": "独立空窗·无CSI重叠", "competing": "仅对比全天候 O6 (~65.7分)", "rule_note": "同时叠加港股通半年度全面纳调；无上位策略遮挡，跑赢 O6 即推荐"},
+            {"quarter": "Q3 季检 (11月中公告→12月首周五)", "overlap": True, "overlap_badge": "与中证12月大调重叠", "competing": "对比沪深300调仓 (~78+分)", "rule_note": "比中证提前约1周执行，仅极高赔率且不锁A股弹药时配置"},
+        ]
+
+        avoid_trims = []
+        for idx_item in (radar.get("indices") or []):
+            for b in ((idx_item.get("diagnostics") or {}).get("cap_breaches") or [])[:4]:
+                avoid_trims.append({
+                    "index_name": idx_item.get("name"),
+                    "index_code": idx_item.get("index_code"),
+                    **b,
+                })
+
+        # Load curated empirical comparison rows
+        empirical_rows = []
+        live_2026_12 = {}
+        emp_meta = {}
+        emp_p = hub.data_dir / "hk_timing_and_stages_empirical.json"
+        if emp_p.exists():
+            try:
+                ed = json.loads(emp_p.read_text(encoding="utf-8"))
+                emp_meta = ed.get("assumptions") or {}
+                live_2026_12 = ed.get("live_2026_12_cycle") or {}
+                ann_cmp = ed.get("ann20_vs_short_pre_ambush_comparison") or {}
+                post_a = ed.get("pool_a_add_post_grid") or {}
+                staged = ed.get("pool_a_staged_entry") or {}
+                twowave = ed.get("pool_a_twowave_swing") or {}
+                wup_15 = (ed.get("pool_b_weight_up_post") or {}).get("dw>=1.5%") or {}
+                wup_08 = (ed.get("pool_b_weight_up_post") or {}).get("dw>=0.8%") or {}
+                pit_d = ed.get("pool_b_pit_drift_pre_ambush") or {}
+
+                def _mk_emp(label: str, pool: str, src: dict, ex_key: Optional[str] = None, note: str = "") -> Dict[str, Any]:
+                    sub = src.get(ex_key) if (ex_key and isinstance(src.get(ex_key), dict)) else src
+                    return {
+                        "strategy_label": label,
+                        "pool": pool,
+                        "n": int(src.get("n") or 0),
+                        "gross_pct": float(src.get("gross_mean_pct") or 0.0),
+                        "net_pct": float(sub.get("net_mean_pct") or 0.0),
+                        "occ_days": float(sub.get("avg_ashare_occ_days") or 0.0),
+                        "opp_o6_pct": float(sub.get("opp_cost_o6_pct") or 0.0),
+                        "nva_o6_pct": float(sub.get("net_value_add_vs_o6_pct") or 0.0),
+                        "win_rate_pct": float(src.get("win_rate_pct") or 0.0),
+                        "note": note,
+                    }
+
+                candidates_emp = [
+                    ("旧基准：提前20天埋伏至公告前 (Ann-20→Ann-1·p=60%)", "恒科新纳入", ann_cmp.get("Ann-20->Ann-1"), "ex_ante_p60", "空占17个无效交易日，大幅跑输O6"),
+                    ("缩短潜伏：提前5天→公告+3天兑现 (Ann-5→Ann+3·p=60%)", "恒科新纳入", ann_cmp.get("Ann-5->Ann+3"), "ex_ante_p60", "仅在港股通既存标的提前短埋伏"),
+                    ("缩短潜伏：提前3天→公告+3天兑现 (Ann-3→Ann+3·p=60%)", "恒科新纳入", ann_cmp.get("Ann-3->Ann+3"), "ex_ante_p60", "胜率71.4%，占资仅7.2天"),
+                    ("分段买入：50% Ann-5 + 50% Ann+1开盘确认→Ann+3 (p=60%)", "恒科新纳入", staged.get("Stage50_Ann-5+50_Ann+1_open->Ann+3"), "ex_ante_p60", "落选止错损耗减半(-0.46%)"),
+                    ("零误判单波：Ann+1开盘买→Ann+3止盈 (100%确定)", "恒科新纳入", post_a.get("Ann+1_open->Ann+3"), None, "公告次日直接跟买，4天落袋"),
+                    ("零误判两波段：Ann+1开盘买→+4%止盈→回踩3%买回→E-1周四", "恒科新纳入", twowave.get("2Wave_Ann+1_open_TP4.0_Rebuy3.0_HKD_T0"), None, "港币T+0买回免额外T+2，胜率71.4% t=+1.89"),
+                    ("反面警示：错过首波再追买 (E-3→E-1周四)", "恒科新纳入", post_a.get("E-3->E-1_Thu"), None, "后段接盘净亏，严禁追高"),
+                    ("8%上限大回补 (dw≥+1.5% · Ann+1开盘→E-1周四)", "8%调权增配", wup_15.get("Ann+1_open->E-1_Thu"), None, "大权重回补+避开周五E-0砸盘才跑赢O6"),
+                    ("8%上限温和调权 (dw≥+0.8% · E-5→E-0周五)", "8%调权增配", wup_08.get("E-5->E-0_Fri_close"), None, "仅够覆盖92bp摩擦，跑输O6，仅WATCH"),
+                    ("纯PIT漂移预埋伏 (0未来函数 · Ann-5→Ann+3)", "8%调权预判", pit_d.get("PIT_Drift_Ann-5->Ann+3"), None, "预测命中率86.2%，但提前埋伏反亏，禁BUY"),
+                ]
+                empirical_rows = [_mk_emp(*x) for x in candidates_emp if x[2]]
+            except Exception:
+                pass
+
+        return {
+            "status": "OK",
+            "trading_context": t_ctx,
+            "schedule_and_overlap": {
+                "current_hstech_cycle": hs_sched,
+                "current_csi_cycle": csi_cyc,
+                "ashare_t2_unlock_date": hs_t2_unlock,
+                "e1_thu_exit_date": hs_e1_thu,
+                "is_csi_overlap": hk_conflicts_with_ashare,
+                "in_csi_campaign": in_csi_campaign,
+                "competing_strategy_id": competing_id,
+                "competing_strategy_label": competing_label,
+                "hurdle_score_100": hurdle_score,
+                "recommended_count": rec_cnt,
+                "verdict_banner": verdict_banner,
+                "four_quarters_overview": four_quarters,
+            },
+            "candidates": candidates,
+            "avoid_trims": avoid_trims[:10],
+            "radar": radar,
+            "empirical_study": {
+                "assumptions": emp_meta,
+                "comparison_rows": empirical_rows,
+                "live_2026_12_cycle": live_2026_12,
+            },
+        }
+
+    return cache.get_or_build(
+        "hk_connect_radar",
+        tag=tag,
+        builder=_build,
+        max_age_sec=120.0,
+        force_refresh=force_refresh,
+        allow_stale_revalidate=allow_swr,
+        schema_prefix="v1|",
+    )

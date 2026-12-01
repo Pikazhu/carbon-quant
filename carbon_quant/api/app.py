@@ -18,6 +18,7 @@ from carbon_quant.api.snapshot_cache import (
     build_accuracy_snapshot,
     build_data_freshness_snapshot,
     build_explorer_campaigns_snapshot,
+    build_hk_connect_radar_snapshot,
     build_official_flows_snapshot,
     build_overview_snapshot,
     build_portfolio_orders_snapshot,
@@ -305,7 +306,7 @@ def create_app() -> FastAPI:
     @application.post("/api/signals/cache/refresh", dependencies=[Depends(_require_admin_or_direct_local)])
     def api_recommendations_cache_refresh() -> Dict[str, Any]:
         res = get_composer().refresh_recommendation_cache_matrix(trigger_reason="manual_api_refresh")
-        snap_cache.invalidate("portfolio_orders", "portfolio_performance", "overview", "u3_dashboard_top5")
+        snap_cache.invalidate("portfolio_orders", "portfolio_performance", "overview", "u3_dashboard_top5", "hk_connect_radar")
         _spawn_bg_warmup()
         return res
 
@@ -330,7 +331,7 @@ def create_app() -> FastAPI:
             top_n=5,
             include_intraday=include_intraday,
         )
-        snap_cache.invalidate("portfolio_orders", "portfolio_performance", "overview", "u3_dashboard_top5")
+        snap_cache.invalidate("portfolio_orders", "portfolio_performance", "overview", "u3_dashboard_top5", "hk_connect_radar")
         _spawn_bg_warmup()
         status = get_portfolio_order_engine()._build_score_refresh_status(u3_dashboard=u3_dash)
         return {
@@ -572,6 +573,10 @@ def create_app() -> FastAPI:
             market_scope=market_scope,
             force_refresh=force_refresh,
         )
+
+    @application.get("/api/index/hk-connect-radar")
+    def api_hk_connect_radar(force_refresh: bool = Query(default=False)) -> Dict[str, Any]:
+        return build_hk_connect_radar_snapshot(snap_cache, force_refresh=force_refresh)
 
     @application.get("/api/monitor/positions")
     def api_get_positions() -> Dict[str, Any]:

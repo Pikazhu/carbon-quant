@@ -44,8 +44,17 @@ class IndexWeightMonitor:
         self._mem_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._ttl_sec = 600.0  # 10-minute in-memory TTL; underlying official weight parquets cached 24h on disk
 
+    def _resolve_hstech_dir(self) -> Optional[Any]:
+        for cand in (
+            self.hub.data_dir / "hstech",
+            (self.hub.legacy_var_dir / "hstech") if self.hub.legacy_var_dir is not None else None,
+        ):
+            if cand is not None and cand.exists():
+                return cand
+        return None
+
     def _analyze_hstech_live_weights(self, ref_date: str, passive_aum_yi: float) -> Dict[str, Any]:
-        """Analyzes HSTECH 8%-cap drift (BOTH over-8% trim risk AND under-8% reset-up opportunity)."""
+        """Analyzes HSTECH 8%-cap drift & official review changes (inclusions, weight-ups, and over-cap trims)."""
         diag: Dict[str, Any] = {
             "data_mode": "CALENDAR_ONLY",
             "weight_as_of": "",
@@ -55,11 +64,12 @@ class IndexWeightMonitor:
             "near_cap_alerts": [],
             "summary": "监控 8% 单票上限季度重置（待同步本地恒科权重快照）",
         }
-        if not self.hub.has_var_warehouse() or self.hub.legacy_var_dir is None:
+        hdir = self._resolve_hstech_dir()
+        if hdir is None:
             return diag
-        w_p = self.hub.legacy_var_dir / "hstech" / "weights.parquet"
-        ev_p = self.hub.legacy_var_dir / "hstech" / "events.parquet"
-        if not w_p.exists():
+        ev_p = hdir / "events.parquet"
+        w_p = (hdir / "weights.parquet") if (hdir / "weights.parquet").exists() else (hdir / "constituents.parquet")
+        if not w_p.exists() and not ev_p.exists():
             return diag
         try:
             # 1. Check if an official announcement is already published in events.parquet for upcoming effective date
@@ -69,8 +79,9 @@ class IndexWeightMonitor:
                 ev["eff_str"] = pd.to_datetime(ev["effective"], errors="coerce").dt.strftime("%Y-%m-%d")
                 act = ev[(ev["ann_str"] <= ref_date) & (ev["eff_str"] > ref_date)]
                 if not act.empty:
-                    downs = act[act["delta_weight"] <= -0.005].sort_values("delta_weight").head(4)
-                    ups = act[act["delta_weight"] >= 0.006].sort_values("delta_weight", ascending=False).head(4)
+                    downs = act[(act["action"] == "remove") | (act["delta_weight"] <= -0.005)].sort_values("delta_weight").head(6)
+                    ups_add = act[(act["action"] == "add") | ((act["action"] == "weight_up") & (act["delta_weight"] >= 0.005))]
+                    ups = ups_add.sort_values("delta_weight", ascending=False).head(8)
                     breaches = [
                         {
                             "code": str(r["code"]),
@@ -79,7 +90,7 @@ class IndexWeightMonitor:
                             "cap_pct": round(float(r["new_weight"]) * 100.0, 2),
                             "delta_pct": round(float(r["delta_weight"]) * 100.0, 2),
                             "est_passive_flow_yi": round(float(r["delta_weight"]) * passive_aum_yi, 1),
-                            "tag": "官方公告压仓减配",
+                            "tag": "官方公告剔除" if str(r.get("action")) == "remove" else "官方公告压仓减配",
                         }
                         for r in downs.to_dict("records")
                     ]
@@ -87,41 +98,65 @@ class IndexWeightMonitor:
                         {
                             "code": str(r["code"]),
                             "name": str(r["name"]),
+                            "action": str(r.get("action") or "weight_up"),
                             "current_weight_pct": round(float(r["old_weight"]) * 100.0, 2),
                             "target_cap_pct": round(float(r["new_weight"]) * 100.0, 2),
                             "delta_pct": round(float(r["delta_weight"]) * 100.0, 2),
                             "est_passive_flow_yi": round(float(r["delta_weight"]) * passive_aum_yi, 1),
-                            "tag": "官方公告增配",
+                            "tag": "官方公告新纳入" if str(r.get("action")) == "add" else "官方公告8%回补增配",
                         }
                         for r in ups.to_dict("records")
                     ]
+                    n_add = int((act["action"] == "add").sum())
+                    n_wup = int(((act["action"] == "weight_up") & (act["delta_weight"] >= 0.005)).sum())
                     diag.update(
                         {
                             "data_mode": "OFFICIAL_ANNOUNCED",
                             "weight_as_of": str(act["ann_str"].max()),
                             "cap_breaches": breaches,
                             "cap_reset_ups": reset_ups,
-                            "summary": f"恒生官方季检已公告：{len(reset_ups)}只显著增配 / {len(breaches)}只权重下调压仓",
+                            "summary": f"恒生官方季检已公告：新纳入 {n_add} 只 / 显著增配 {n_wup} 只 / 压仓减配 {len(breaches)} 只",
                         }
                     )
                     return diag
 
-            # 2. Pre-announcement live weight drift estimation from last effective weights + HK daily bars
+            if not w_p.exists():
+                return diag
+            # 2. Pre-announcement live weight drift estimation from last effective weights + HK daily bars & live quotes
             wdf = pd.read_parquet(w_p)
+            if "side" in wdf.columns:
+                wdf = wdf[wdf["side"] == "after"].copy()
             wdf["eff_str"] = pd.to_datetime(wdf["effective"], errors="coerce").dt.strftime("%Y-%m-%d")
             lat_eff = wdf[wdf["eff_str"] <= ref_date]["eff_str"].max()
             if not lat_eff or pd.isna(lat_eff):
                 return diag
             last_w = wdf[wdf["eff_str"] == lat_eff].copy()
-            daily_dir = self.hub.legacy_var_dir / "daily"
+            bar_dirs = [
+                d
+                for d in (
+                    hdir / "daily",
+                    hdir / "adjusted",
+                    (self.hub.legacy_var_dir / "daily") if self.hub.legacy_var_dir is not None else None,
+                )
+                if d is not None and d.exists()
+            ]
+            hk_live: Dict[str, float] = {}
+            try:
+                qmap = self.hub.get_live_quotes([f"{str(r['code'])[:5].zfill(5)}.HK" for r in last_w.to_dict("records")])
+                for kq, vq in qmap.items():
+                    pv = float(vq.get("price") or vq.get("last_close") or 0.0)
+                    if pv > 0:
+                        hk_live[kq[:5].zfill(5)] = pv
+            except Exception:
+                pass
             rows = []
             for r in last_w.to_dict("records"):
                 c_hk = str(r["code"])
-                w0 = float(r.get("new_weight") or 0.0)
+                w0 = float(r.get("weight") if r.get("weight") is not None else (r.get("new_weight") or 0.0))
                 if w0 <= 0:
                     continue
-                fp = daily_dir / f"{c_hk}.parquet"
-                if not fp.exists():
+                fp = next((bd / f"{c_hk}.parquet" for bd in bar_dirs if (bd / f"{c_hk}.parquet").exists()), None)
+                if fp is None:
                     continue
                 df_h = pd.read_parquet(fp, columns=["date", "close"])
                 df_h["dstr"] = pd.to_datetime(df_h["date"]).dt.strftime("%Y-%m-%d")
@@ -129,7 +164,8 @@ class IndexWeightMonitor:
                 s1 = df_h[df_h["dstr"] <= ref_date].tail(1)
                 if s0.empty or s1.empty:
                     continue
-                p0, p1 = float(s0["close"].iloc[0]), float(s1["close"].iloc[0])
+                p0 = float(s0["close"].iloc[0])
+                p1 = float(hk_live.get(c_hk[:5].zfill(5)) or s1["close"].iloc[0] or 0.0)
                 if p0 > 0 and p1 > 0:
                     rows.append({"code": c_hk, "name": str(r["name"]), "w0": w0, "ret": p1 / p0 - 1.0, "last_d": str(s1["dstr"].iloc[0])})
             if not rows:

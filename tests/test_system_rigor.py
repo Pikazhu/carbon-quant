@@ -2336,6 +2336,158 @@ class TestCarbonQuantRigor(unittest.TestCase):
                 r_ep = client.get(ep)
                 self.assertEqual(r_ep.status_code, 200, f"{ep} returned {r_ep.status_code}")
 
+    def test_hk_connect_radar_t2_scoring_and_opportunity_cost_hurdle(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from pathlib import Path
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        from carbon_quant.api.app import create_app
+        from carbon_quant.monitor import get_index_weight_monitor, PortfolioOrderEngine
+        from carbon_quant.scoring import MultiStrategyComposer
+        from carbon_quant.strategies.base import SellPlan, StrategySignal
+        from carbon_quant.strategies.hstech_weight_cap import HSTECHWeightCapStrategy
+
+        # 1. Verify IndexWeightMonitor & HSTECHWeightCapStrategy read `data_store/hstech/constituents.parquet` & `events.parquet`
+        mon = get_index_weight_monitor()
+        hdir = mon._resolve_hstech_dir()
+        if hdir is not None and (hdir / "events.parquet").exists():
+            diag_ann = mon._analyze_hstech_live_weights("2026-12-01", passive_aum_yi=2680.0)
+            self.assertEqual(diag_ann["data_mode"], "OFFICIAL_ANNOUNCED")
+            self.assertTrue(len(diag_ann["cap_reset_ups"]) > 0 or len(diag_ann["cap_breaches"]) > 0)
+            diag_pre = mon._analyze_hstech_live_weights("2026-08-10", passive_aum_yi=2680.0)
+            self.assertIn(diag_pre["data_mode"], ("LIVE_DRIFT_DIAGNOSTIC", "OFFICIAL_ANNOUNCED"))
+
+            hs = HSTECHWeightCapStrategy(mon.hub)
+            sigs_dec = hs.generate_signals(as_of_date="2026-12-01", top_n=8)
+            self.assertGreater(len(sigs_dec), 0)
+            for s in sigs_dec:
+                self.assertIn("canonical_hk_hold_days", s.extra)
+                self.assertEqual(s.extra.get("ashare_occupied_days_incl_t2"), int(s.extra["canonical_hk_hold_days"]) + 2)
+
+        # 2. Verify Composer (hold + 2) T+2 penalty scoring & cross-strategy monotonicity
+        comp = MultiStrategyComposer()
+        comp.hub.list_strategy_scores = lambda: {}  # type: ignore[method-assign]
+
+        def _mk(code: str, sid: str, idx: str, ev: float, hd: int, mkt: str = "CN", direc: str = "BUY", ex: dict = None):
+            return StrategySignal(
+                code=code,
+                name=code,
+                market=mkt,
+                strategy_id=sid,
+                index_code=idx,
+                event_type="TEST_EV",
+                direction=direc,
+                consensus_tier="NON_CONSENSUS_SWEET_SPOT",
+                quant_score=75.0,
+                inclusion_prob=0.95,
+                confidence=0.85,
+                current_price=20.0,
+                admc_yi=100.0,
+                adv20_yi=1.0,
+                est_weight_delta_pct=1.0,
+                net_passive_flow_yi=5.0,
+                flow_impact_days=3.0,
+                expected_return_pct=ev,
+                capital_annualized_return_pct=60.0,
+                as_of_date="2026-09-01",
+                entry_window="TEST",
+                sell_plan=SellPlan("E0", "2026-09-15", hd, 10.0, 0.0, "E0", "None"),
+                factor_scores={sid: 75.0},
+                rationale="test",
+                extra=ex or {},
+            )
+
+        sig_csi = _mk("001399", "csi_index_rebalance", "000300", 3.80, 10)
+        sig_hk_buy = _mk("03750.HK", "hstech_weight_cap", "HSTECH", 2.35, 7, mkt="HK", direc="BUY", ex={"canonical_hk_hold_days": 7})
+        sig_o6 = _mk("000001", "u3_midsmall_multifactor", "000852", 1.00, 10)
+        sig_hk_watch = _mk("09988.HK", "hstech_weight_cap", "HSTECH", 0.45, 8, mkt="HK", direc="WATCH", ex={"canonical_hk_hold_days": 8})
+        fake_risk = {c: {"regime": "general", "total_penalty": 0.0, "penalties": [], "fund_crowding": None} for c in ("001399", "03750.", "000001", "09988.")}
+        with patch.object(comp.rebalance_strat, "generate_cycle_signals", return_value=[sig_csi]), \
+             patch.object(comp.weight_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.star50_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.csi1000_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.u3_strat, "generate_signals", return_value=[sig_o6]), \
+             patch.object(comp.calendar_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.div_fcf_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.hstech_strat, "generate_signals", return_value=[sig_hk_buy, sig_hk_watch]), \
+             patch.object(comp.chip_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.pead_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.momentum_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.buyback_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.risk_overlay, "evaluate_batch", return_value=fake_risk), \
+             patch.object(comp.hub, "get_live_quotes", return_value={}):
+            out = comp.build_recommendations(enable_companion_strategies=True, top_k=10)
+        by_c = {r["code"]: r for r in out["recommendations"]}
+        self.assertGreater(by_c["001399"]["final_score"], by_c["03750.HK"]["final_score"])
+        self.assertGreater(by_c["03750.HK"]["final_score"], by_c["000001"]["final_score"])
+        self.assertGreater(by_c["000001"]["final_score"], by_c["09988.HK"]["final_score"])
+        self.assertLess(by_c["03750.HK"]["final_score"], 85.0)
+        self.assertIn("T+2", " ".join(x.get("detail", "") for x in by_c["03750.HK"]["expected_return_breakdown"]))
+
+        # 3. Verify PortfolioOrderEngine off-season (2026-09-01) opportunity-cost hurdle vs O6 & <= 5 cap
+        eng = PortfolioOrderEngine()
+        bj = timezone(timedelta(hours=8))
+        db_snap = self._snapshot_autopilot_tables(eng.hub)
+        mock_u3 = {
+            "as_of_date": "2026-08-31",
+            "holdings": [
+                {"slot": i + 1, "code": f"30000{i}", "name": f"O6_{i}", "score_100": 66.0 - i * 0.2, "expected_10d_excess_pct": 1.0, "industry": f"IND{i}", "close": 20.0}
+                for i in range(6)
+            ],
+            "ranked_pool_35": [
+                {"rank": i + 1, "code": f"30000{i}", "name": f"O6_{i}", "score_100": 66.0 - i * 0.2, "expected_10d_excess_pct": 1.0, "industry": f"IND{i}", "close": 20.0}
+                for i in range(10)
+            ],
+        }
+        hk_strong = {
+            "code": "09961.HK", "name": "携程集团-S", "market": "HK", "strategy_id": "hstech_weight_cap",
+            "event_type": "HSTECH_ADD", "direction": "BUY", "final_score": 74.5, "expected_return_pct": 2.35,
+            "current_price": 420.0, "suggested_buy_limit_price": 428.4, "risk_penalty": 0.0, "est_weight_delta_pct": 1.6,
+            "sell_plan": {"target_exit_date": "2026-09-03", "expected_holding_days": 4},
+            "extra": {"canonical_hk_hold_days": 4, "empirical_win_rate_pct": 71.4, "return_interval_label": "-6.5% ~ +12.5% (80%区间)"},
+        }
+        hk_weak = {**hk_strong, "code": "09988.HK", "final_score": 60.0, "expected_return_pct": 0.45}
+        try:
+            eng.reset_portfolio(clear_autopilot_history=True)
+            with patch.object(eng.hub, "get_live_quotes", return_value={"000300": {"price": 3900.0, "last_close": 3900.0}, "000001": {"price": 3500.0, "last_close": 3500.0}}), \
+                 patch.object(eng.hub, "get_index_close_map", return_value={"2026-08-31": 3900.0}):
+                sheet_win = eng.build_daily_order_sheet([hk_strong], now_utc=datetime(2026, 8, 31, 20, 0, tzinfo=bj).astimezone(timezone.utc), auto_settle=False, u3_dashboard=mock_u3)
+                hk_buys = [b for b in sheet_win["buy_orders"] if b["market"] == "HK_CONNECT"]
+                self.assertEqual(len(hk_buys), 1)
+                self.assertIn("T+2", hk_buys[0]["capital_occupancy_label"])
+                self.assertIn("ref_amount_200w_wan", hk_buys[0])
+                self.assertIn("risk_tier_badge", hk_buys[0])
+                self.assertIsNotNone(hk_buys[0]["suggested_buy_limit_price"])
+                self.assertLessEqual(len(sheet_win["buy_orders"]), 5)
+
+                sheet_lose = eng.build_daily_order_sheet([hk_weak], now_utc=datetime(2026, 8, 31, 20, 0, tzinfo=bj).astimezone(timezone.utc), auto_settle=False, u3_dashboard=mock_u3)
+                self.assertEqual(len([b for b in sheet_lose["buy_orders"] if b["market"] == "HK_CONNECT"]), 0)
+        finally:
+            self._restore_autopilot_tables(eng.hub, db_snap)
+            eng._reconciled_nav_sig = None
+
+        # 4. API endpoint & V2 frontend guards
+        app = create_app()
+        client = TestClient(app)
+        r_hk = client.get("/api/index/hk-connect-radar")
+        self.assertEqual(r_hk.status_code, 200)
+        body = r_hk.json()
+        self.assertEqual(body["status"], "OK")
+        self.assertIn("schedule_and_overlap", body)
+        self.assertEqual(len(body["schedule_and_overlap"]["four_quarters_overview"]), 4)
+        self.assertIn("radar", body)
+        self.assertIn("empirical_study", body)
+
+        web_dir = Path(__file__).resolve().parents[1] / "carbon_quant" / "web"
+        v2_html = (web_dir / "v2.html").read_text(encoding="utf-8")
+        v2_js = (web_dir / "v2.js").read_text(encoding="utf-8")
+        self.assertIn("v2HkRadarSection", v2_html)
+        self.assertIn("v2HkCandidatesBody", v2_html)
+        self.assertIn("loadV2HkConnectRadar", v2_js)
+        self.assertLess(v2_html.index('data-tab="tab-home"'), v2_html.index('data-tab="tab-index-rebal"'))
+        self.assertLess(v2_html.index('data-tab="tab-index-rebal"'), v2_html.index('data-tab="tab-u3-o6"'))
+        self.assertLess(v2_html.index('data-tab="tab-u3-o6"'), v2_html.index('data-tab="tab-ops"'))
+
 
 if __name__ == "__main__":
     unittest.main()
