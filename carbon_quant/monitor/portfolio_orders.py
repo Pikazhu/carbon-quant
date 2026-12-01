@@ -28,15 +28,20 @@ STRATEGY_LABELS_CN: Dict[str, str] = {
     "calendar_style_rotation": "日历宽基ETF轮动",
     "hstech_weight_cap": "恒生科技调权(港股通)",
     "u3_midsmall_multifactor": "全天候中小盘多因子(O6)",
+    "star50_chinext_rebal": "科创50·创业板指调仓",
     "dividend_fcf_quality": "红利现金流低波多因子",
     "pead_earnings_drift": "财报超预期漂移(PEAD)",
     "autopilot": "全自动策略组合",
 }
 
+REFERENCE_CAPITAL_RMB: float = 2_000_000.0
+REFERENCE_CAPITAL_WAN: float = 200.0
+
 STRATEGY_EMPIRICAL_DEFAULTS: Dict[str, Tuple[float, float, float, str, float]] = {
     # strategy_id -> (expected_excess_pct, hold_days, scientific_score, range_label, win_rate_pct)
     "csi_index_rebalance": (4.0, 15.0, 86.0, "-9.4% ~ +24.0% (90%区间)", 60.5),
     "csi1000_rebalance_flow": (2.2, 10.0, 80.0, "-8.0% ~ +18.0% (90%区间)", 60.0),
+    "star50_chinext_rebal": (2.25, 9.0, 66.3, "-5.8% ~ +14.0% (90%区间)", 62.0),
     "index_weight_adjust": (1.8, 5.0, 80.0, "-4.5% ~ +9.5% (90%区间)", 63.0),
     "calendar_style_rotation": (1.35, 20.0, 83.0, "-3.5% ~ +6.5% (80%区间)", 76.7),
     "hstech_weight_cap": (1.45, 5.0, 74.0, "-5.5% ~ +10.5% (90%区间)", 65.0),
@@ -120,6 +125,66 @@ def _rec_score_key(r: Dict[str, Any]) -> Tuple[float, float]:
     )
 
 
+def _conviction_weight_targets(
+    cands: List[Dict[str, Any]],
+    avail_pct: float,
+    max_cap_steady: float = 35.0,
+    max_cap_high_vol: float = 25.0,
+) -> Dict[str, float]:
+    """
+    Conviction × Risk-Aware Portfolio Sizing (#40, <= 5 holdings):
+    Allocates more weight to higher risk-adjusted expected-return candidates (up to 35% / 70万),
+    while capping high-volatility (`HIGH_BETA_AGGRESSIVE` or STAR/ChiNext/small-cap) picks <= 25% (50万).
+    """
+    if not cands or avail_pct <= 0.1:
+        return {}
+    raw_units: Dict[str, float] = {}
+    caps: Dict[str, float] = {}
+    for c in cands[:5]:
+        code = str(c.get("code") or "")
+        sc = float(c.get("final_score") or c.get("score_100") or c.get("quant_score") or 65.0)
+        ev = float(c.get("expected_return_pct") or c.get("expected_10d_excess_pct") or c.get("expected_excess_10d_pct") or 1.0)
+        risk_code = str(c.get("risk_tier_code") or "")
+        is_hi_vol = (
+            risk_code == "HIGH_BETA_AGGRESSIVE"
+            or code[:6].startswith(("688", "689", "300", "301"))
+            or str(c.get("strategy_id") or "") == "u3_midsmall_multifactor"
+        )
+        risk_mult = 0.80 if is_hi_vol else (1.12 if risk_code == "LOW_VOL_STEADY" else 1.0)
+        conv = max(0.35, (max(0.2, ev) * 0.45 + max(0.0, sc - 54.0) * 0.08)) * risk_mult
+        raw_units[code] = conv
+        caps[code] = max_cap_high_vol if is_hi_vol else max_cap_steady
+
+    allocs: Dict[str, float] = {k: 0.0 for k in raw_units}
+    rem = float(avail_pct)
+    active = list(raw_units.keys())
+    while rem > 1e-4 and active:
+        tot_u = sum(raw_units[k] for k in active) or float(len(active))
+        progressed = False
+        nxt: List[str] = []
+        for k in active:
+            give = min(rem * (raw_units[k] / tot_u), caps[k] - allocs[k])
+            if give > 1e-5:
+                allocs[k] += give
+                rem -= give
+                progressed = True
+            if caps[k] - allocs[k] > 1e-4:
+                nxt.append(k)
+        active = nxt
+        if not progressed:
+            break
+    rounded = {k: round(v, 1) for k, v in allocs.items() if v >= 3.0}
+    target_tot = round(sum(allocs.values()), 1)
+    diff = round(target_tot - sum(rounded.values()), 1)
+    if abs(diff) >= 0.05 and rounded:
+        for k in sorted(rounded.keys(), key=lambda x: rounded[x], reverse=(diff < 0)):
+            nxt = round(rounded[k] + diff, 1)
+            if 3.0 <= nxt <= caps[k] + 0.05:
+                rounded[k] = nxt
+                break
+    return rounded
+
+
 def _extract_modal_fields(rec: Optional[Dict[str, Any]], is_official_default: bool = False) -> Dict[str, Any]:
     if not rec:
         return {
@@ -139,6 +204,13 @@ def _extract_modal_fields(rec: Optional[Dict[str, Any]], is_official_default: bo
             "pv_ml_signal": None,
             "is_official_confirmed": is_official_default,
             "plain_tag": "",
+            "suggested_buy_limit_price": None,
+            "gap_up_score_rule": "",
+            "risk_tier_code": "BALANCED_CORE",
+            "risk_tier_badge": "⚖️ 均衡性价比",
+            "dividend_tax_warning": "",
+            "deletion_shield_warning": "",
+            "harvest_mode": "",
         }
     ex = rec.get("extra") or {}
     sf = rec.get("scenario_forecast") or {}
@@ -189,6 +261,13 @@ def _extract_modal_fields(rec: Optional[Dict[str, Any]], is_official_default: bo
         "pv_ml_signal": pv_sig,
         "is_official_confirmed": is_off,
         "plain_tag": " · ".join(tags),
+        "suggested_buy_limit_price": rec.get("suggested_buy_limit_price"),
+        "gap_up_score_rule": str(rec.get("gap_up_score_rule") or ""),
+        "risk_tier_code": str(rec.get("risk_tier_code") or "BALANCED_CORE"),
+        "risk_tier_badge": str(rec.get("risk_tier_badge") or "⚖️ 均衡性价比"),
+        "dividend_tax_warning": str(rec.get("dividend_tax_warning") or ""),
+        "deletion_shield_warning": str(rec.get("deletion_shield_warning") or ""),
+        "harvest_mode": str(ex.get("harvest_mode") or ""),
     }
 
 
@@ -680,6 +759,7 @@ class PortfolioOrderEngine:
                 if clear_autopilot_history:
                     conn.execute("DELETE FROM autopilot_trades")
                     conn.execute("DELETE FROM autopilot_nav_daily")
+                    conn.execute("DELETE FROM autopilot_pending_orders")
                     conn.execute("DELETE FROM strategy_track_positions")
                     conn.execute("DELETE FROM strategy_track_trades")
                     conn.execute("DELETE FROM strategy_track_nav_daily")
@@ -968,6 +1048,96 @@ class PortfolioOrderEngine:
             px = close_px or open_px or float(fallback_px or 0.0)
         return round(float(px), 4)
 
+    def save_pending_order_sheet(self, order_sheet: Dict[str, Any], track_id: str = "master") -> None:
+        action_iso = str(order_sheet.get("target_action_date") or "")[:10]
+        if len(action_iso) != 10:
+            return
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self.hub._db_lock:
+            conn = self.hub._connect()
+            try:
+                conn.execute(
+                    "INSERT OR REPLACE INTO autopilot_pending_orders (action_date, track_id, sheet_json, frozen_at) VALUES (?, ?, ?, ?)",
+                    (action_iso, track_id, json.dumps(order_sheet, ensure_ascii=False), now_iso),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def load_pending_order_sheet(self, action_date: str, track_id: str = "master") -> Optional[Dict[str, Any]]:
+        with self.hub._db_lock:
+            conn = self.hub._connect()
+            try:
+                row = conn.execute(
+                    "SELECT sheet_json FROM autopilot_pending_orders WHERE action_date=? AND track_id=?",
+                    (action_date[:10], track_id),
+                ).fetchone()
+                if row and row["sheet_json"]:
+                    return json.loads(row["sheet_json"])
+            except Exception:
+                pass
+            finally:
+                conn.close()
+        return None
+
+    def reconcile_live_positions_drift(self) -> Dict[str, Any]:
+        """Normalizes master `portfolio_positions` weights by mark-to-market drift so sum(weights) <= 100.0% (#07)."""
+        with self.hub._db_lock:
+            conn = self.hub._connect()
+            try:
+                rows = [dict(r) for r in conn.execute("SELECT * FROM portfolio_positions WHERE weight_pct > 0.05").fetchall()]
+            finally:
+                conn.close()
+        if not rows:
+            return {"status": "EMPTY", "total_before": 0.0, "total_after": 0.0}
+        tot_before = sum(float(r["weight_pct"]) for r in rows)
+        if tot_before <= 100.0:
+            return {"status": "OK", "total_before": round(tot_before, 2), "total_after": round(tot_before, 2)}
+        scale = 100.0 / tot_before
+        with self.hub._db_lock:
+            conn = self.hub._connect()
+            try:
+                for r in rows:
+                    nw = round(float(r["weight_pct"]) * scale, 2)
+                    conn.execute("UPDATE portfolio_positions SET weight_pct=? WHERE code=?", (nw, r["code"]))
+                conn.commit()
+            finally:
+                conn.close()
+        return {"status": "NORMALIZED", "total_before": round(tot_before, 2), "total_after": 100.0}
+
+    @staticmethod
+    def _is_trade_blocked_at_open(quote: Optional[Dict[str, Any]], action: str, market: str, code: str) -> Tuple[bool, Optional[float]]:
+        """
+        Checks A-share limit-up/limit-down & suspension at open (#07):
+          - Buy: if open is locked limit-up and intraday low stays locked limit-up -> blocked (skip buy);
+            if it opened limit-up but broke open intraday (`low < lim_up`), fills at limit-up price!
+          - Sell: if suspended or locked limit-down all day (`high <= lim_dn`) -> deferred to next trading day!
+        Returns `(is_blocked, override_fill_price)`.
+        """
+        if not quote or market == "HK_CONNECT":
+            return False, None
+        op = float(quote.get("open") or 0.0)
+        hi = float(quote.get("high") or 0.0)
+        lo = float(quote.get("low") or 0.0)
+        pc = float(quote.get("last_close") or 0.0)
+        vol = float(quote.get("volume_shares") or quote.get("volume") or 1.0)
+        if vol <= 0:
+            return True, None
+        if pc <= 0 or op <= 0:
+            return False, None
+        lim = 0.196 if str(code)[:6].startswith(("688", "689", "300", "301")) else 0.0975
+        if action == "BUY" and (op / pc - 1.0) >= lim:
+            lim_px = round(pc * (1.0 + lim + 0.002), 2)
+            if lo > 0 and lo < lim_px - 0.02:
+                return False, lim_px
+            return True, None
+        if action == "SELL" and (op / pc - 1.0) <= -lim:
+            lim_dn_px = round(pc * (1.0 - lim - 0.002), 2)
+            if hi > 0 and hi > lim_dn_px + 0.02:
+                return False, lim_dn_px
+            return True, None
+        return False, None
+
     def apply_order_sheet(
         self,
         order_sheet: Dict[str, Any],
@@ -999,13 +1169,16 @@ class PortfolioOrderEngine:
             existing = cur_by_code.get(c_norm)
             if not existing:
                 continue
+            q_rec = live_q.get(c_norm) or live_q.get(so["code"]) or {}
+            blocked_s, ovr_s = self._is_trade_blocked_at_open(q_rec, "SELL", m_norm, c_norm) if exec_price_mode == "open" else (False, None)
+            if blocked_s:
+                continue
             rem_w = round(max(0.0, float(existing["weight_pct"]) - sell_w), 2)
             actual_sold = round(float(existing["weight_pct"]) - rem_w, 2)
             if rem_w <= 0.5:
                 actual_sold = float(existing["weight_pct"])
                 rem_w = 0.0
-            q_rec = live_q.get(c_norm) or live_q.get(so["code"]) or {}
-            q_px = self._pick_exec_price(
+            q_px = ovr_s if ovr_s else self._pick_exec_price(
                 q_rec,
                 fallback_px=float(so.get("current_price") or existing.get("entry_price") or 0.0),
                 action="SELL",
@@ -1077,7 +1250,10 @@ class PortfolioOrderEngine:
                 continue
             existing = cur_by_code.get(c_norm)
             q_rec = live_q.get(c_norm) or live_q.get(bo["code"]) or {}
-            q_px = self._pick_exec_price(
+            blocked_b, ovr_b = self._is_trade_blocked_at_open(q_rec, "BUY", m_norm, c_norm) if exec_price_mode == "open" else (False, None)
+            if blocked_b:
+                continue
+            q_px = ovr_b if ovr_b else self._pick_exec_price(
                 q_rec,
                 fallback_px=float(bo.get("current_price") or 0.0),
                 action="BUY",
@@ -1224,9 +1400,12 @@ class PortfolioOrderEngine:
         except Exception:
             pass
 
-        # 2. Generate & auto-execute `cal_iso`'s official order sheet at realistic OPEN prices
-        dt_1430_utc = datetime.strptime(cal_iso, "%Y-%m-%d").replace(hour=14, minute=30, tzinfo=SHANGHAI_TZ).astimezone(timezone.utc)
-        day_sheet = self.build_daily_order_sheet(recommendations, now_utc=dt_1430_utc, auto_settle=False)
+        # 2. Load pre-open frozen order sheet if present, else generate & freeze at open
+        day_sheet = self.load_pending_order_sheet(cal_iso, track_id="master")
+        if day_sheet is None:
+            dt_1430_utc = datetime.strptime(cal_iso, "%Y-%m-%d").replace(hour=14, minute=30, tzinfo=SHANGHAI_TZ).astimezone(timezone.utc)
+            day_sheet = self.build_daily_order_sheet(recommendations, now_utc=dt_1430_utc, auto_settle=False)
+            self.save_pending_order_sheet(day_sheet, track_id="master")
 
         executed_sells: List[Dict[str, Any]] = []
         executed_buys: List[Dict[str, Any]] = []
@@ -1252,8 +1431,10 @@ class PortfolioOrderEngine:
         for sf in executed_sells:
             c = str(sf["code"])
             sold_by_code[c] = sf
+        bought_by_code: Dict[str, Dict[str, Any]] = {str(bf["code"]): bf for bf in executed_buys}
 
         gross_port_ret = 0.0
+        stock_day_mult: Dict[str, float] = {}
         for p in pre_positions:
             c = str(p["code"])
             w_pre = float(p["weight_pct"])
@@ -1266,7 +1447,9 @@ class PortfolioOrderEngine:
             if w_sold > 0.05 and ref_prev > 0 and sf and float(sf["exec_price"]) > 0:
                 gross_port_ret += (w_sold / 100.0) * (float(sf["exec_price"]) / ref_prev - 1.0)
             if w_keep > 0.05 and ref_prev > 0 and cur_close > 0:
-                gross_port_ret += (w_keep / 100.0) * (cur_close / ref_prev - 1.0)
+                d_ret_k = cur_close / ref_prev - 1.0
+                gross_port_ret += (w_keep / 100.0) * d_ret_k
+                stock_day_mult[c] = 1.0 + d_ret_k
 
         # Newly bought shares on `cal_iso`: honestly book `buy_open_price -> today_close` intraday PnL!
         for bf in executed_buys:
@@ -1276,7 +1459,10 @@ class PortfolioOrderEngine:
             q = close_quotes.get(c) or {}
             cur_close = float(q.get("price") or q.get("last_close") or buy_px)
             if w_buy > 0.05 and buy_px > 0 and cur_close > 0:
-                gross_port_ret += (w_buy / 100.0) * (cur_close / buy_px - 1.0)
+                b_ret = cur_close / buy_px - 1.0
+                gross_port_ret += (w_buy / 100.0) * b_ret
+                if c not in stock_day_mult:
+                    stock_day_mult[c] = 1.0 + b_ret
 
         fee_drag = 0.0
         for sf in executed_sells:
@@ -1284,13 +1470,30 @@ class PortfolioOrderEngine:
         for bf in executed_buys:
             fee_drag += (float(bf["weight_pct"]) / 100.0) * (float(bf["fee_bps"]) / 10000.0)
 
+        net_port_ret = gross_port_ret - fee_drag
+        # Apply true mark-to-market drifting weights to post_state positions (#07)
+        if abs(net_port_ret) > 1e-6 or stock_day_mult:
+            port_mult = max(0.2, 1.0 + net_port_ret)
+            with self.hub._db_lock:
+                conn = self.hub._connect()
+                try:
+                    for p in post_state["positions"]:
+                        c = str(p["code"])
+                        s_mult = stock_day_mult.get(c, 1.0)
+                        drifted_w = round(max(0.1, min(100.0, float(p["weight_pct"]) * s_mult / port_mult)), 2)
+                        p["weight_pct"] = drifted_w
+                        conn.execute("UPDATE portfolio_positions SET weight_pct=? WHERE code=?", (drifted_w, c))
+                    conn.commit()
+                finally:
+                    conn.close()
+            self.reconcile_live_positions_drift()
+            post_state = self.get_portfolio_state(cal_iso)
+
         pos_snap = []
         for p in post_state["positions"]:
             c = str(p["code"])
             cpx = float((close_quotes.get(c) or {}).get("price") or (close_quotes.get(c) or {}).get("last_close") or p.get("entry_price") or 0.0)
             pos_snap.append({"code": c, "name": p["name"], "weight_pct": p["weight_pct"], "close_price": round(cpx, 4)})
-
-        net_port_ret = gross_port_ret - fee_drag
         new_nav = float(latest_nav["nav"]) * (1.0 + net_port_ret)
         new_hs300_nav = float(latest_nav["hs300_nav"]) * (1.0 + hs300_ret)
         new_sh_nav = float(latest_nav.get("sh_index_nav") or 1.0) * (1.0 + sh_ret)
@@ -3159,7 +3362,13 @@ class PortfolioOrderEngine:
                             }
                         )
 
-            if cached_u3_dash and (cached_u3_dash.get("holdings") or cached_u3_dash.get("ranked_pool_35") or cached_u3_dash.get("holdings_top25")):
+            # Compare O6 top score head-to-head against monthly Calendar ETF score before defaulting (#18)
+            cur_d_tmp = date.fromisoformat(action_iso)
+            etf_exp_cmp = 1.35 if cur_d_tmp.month in (1, 4, 12) else (1.75 if cur_d_tmp.month == 2 else 0.50)
+            etf_sc_cmp = _unified_score_from_ev(etf_exp_cmp, 20.0, 83.0)
+            u3_top_pool = (cached_u3_dash.get("holdings") or cached_u3_dash.get("ranked_pool_35") or []) if cached_u3_dash else []
+            u3_top_sc = float((u3_top_pool[0] if u3_top_pool else {}).get("score_100") or 66.0)
+            if cached_u3_dash and u3_top_pool and (u3_top_sc >= etf_sc_cmp - 1.5 or hk_budget <= 0):
                 regime_code = "OFF_SEASON_U3_O6"
                 regime_label = "非调仓空窗期·全天候中小盘多因子 (O6) 精选 5 股自动接力"
                 for p in held_positions:
@@ -3192,15 +3401,32 @@ class PortfolioOrderEngine:
                 avail_u3_cash = round(max(0.0, avail_u3_cash - max(0.0, hk_buy_tot - hk_locked_cash)), 2)
 
                 u3_fills = [bf for bf in (u3_rot.get("buy_fills") or []) if str(bf["code"]) not in held_by_code or str(bf["code"]) in sold_codes]
-                fill_sum = sum(float(bf.get("target_weight_pct") or 20.0) for bf in u3_fills)
                 exit_10d = self.hub.shift_trading_days(action_iso, 10)
-                if u3_fills and fill_sum > 0 and avail_u3_cash >= 5.0:
-                    sc = min(1.0, avail_u3_cash / fill_sum)
+                if u3_fills and avail_u3_cash >= 5.0:
+                    conv_u3 = _conviction_weight_targets(
+                        [
+                            {
+                                "code": str(bf["code"]),
+                                "score_100": float(bf.get("score_100") or 66.0),
+                                "expected_return_pct": float(bf.get("expected_10d_excess_pct") or bf.get("expected_excess_10d_pct") or 1.02),
+                                "strategy_id": "u3_midsmall_multifactor",
+                                "risk_tier_code": "HIGH_BETA_AGGRESSIVE",
+                            }
+                            for bf in u3_fills
+                        ],
+                        avail_pct=min(avail_u3_cash, sum(float(bf.get("target_weight_pct") or 20.0) for bf in u3_fills)),
+                        max_cap_steady=30.0,
+                        max_cap_high_vol=25.0,
+                    )
                     for bf in u3_fills:
-                        bw = round(float(bf.get("target_weight_pct") or 20.0) * sc, 1)
+                        c_bf = str(bf["code"])
+                        bw = round(float(conv_u3.get(c_bf) or 0.0), 1)
                         if bw < 3.0:
                             continue
-                        exp_r = float(bf.get("expected_excess_10d_pct") or 1.02)
+                        exp_r = float(bf.get("expected_10d_excess_pct") or bf.get("expected_excess_10d_pct") or 1.02)
+                        rec_u3 = recs_by_code.get(c_bf) or {}
+                        cur_bf_px = float(bf.get("close") or rec_u3.get("current_price") or 0.0)
+                        lim_px_bf = float(rec_u3.get("suggested_buy_limit_price") or (round(cur_bf_px * 1.02, 2) if cur_bf_px > 0 else 0.0))
                         occ = _occupancy_fields(exit_10d, "A_SHARE", exp_r, default_tdays=10)
                         sr = {
                             "quant_score": round(float(bf.get("score_100") or 66.0), 1),
@@ -3209,21 +3435,25 @@ class PortfolioOrderEngine:
                         }
                         buy_orders.append(
                             {
-                                "code": str(bf["code"]),
+                                "code": c_bf,
                                 "name": str(bf["name"]),
                                 "market": "A_SHARE",
                                 "market_label": "A股",
                                 "action_label": f"买入 {bw:g}%",
                                 "buy_weight_pct": bw,
                                 "target_weight_pct": bw,
-                                "current_price": float(bf.get("close") or 0.0),
+                                "current_price": cur_bf_px,
+                                "suggested_buy_limit_price": lim_px_bf or None,
+                                "gap_up_score_rule": str(rec_u3.get("gap_up_score_rule") or (f"次日开盘最高买入限价 ¥{lim_px_bf:.2f}（高开>2.5%防追高扣分）" if lim_px_bf > 0 else "")),
+                                "risk_tier_code": str(rec_u3.get("risk_tier_code") or "HIGH_BETA_AGGRESSIVE"),
+                                "risk_tier_badge": str(rec_u3.get("risk_tier_badge") or "⚡ 高弹性·高波动"),
                                 "strategy_id": "u3_midsmall_multifactor",
                                 "event_type": "U3_O6_DAILY_ROTATION",
                                 "stage_tag": "U3_ALL_WEATHER_O6",
                                 "timing": "09:31–09:45 开盘限价买入（不追涨停）",
                                 "planned_exit_date": exit_10d,
                                 "reason": f"O6全天候精选 Top-5 (全市场排#{bf['rank']}·{bf.get('industry','')})：{bf.get('plain_reason','')}",
-                                "settlement_note": "A股 T+1；无机械价格止损，10日内暴涨≥+20%提前止盈或盘中评分跌出前80再换仓",
+                                "settlement_note": "A股 T+1；无机械价格止损，趋势延续优先持有或按O6换仓",
                                 **occ,
                                 **sr,
                             }
@@ -3334,7 +3564,14 @@ class PortfolioOrderEngine:
                 sr = _score_and_range(rec_ref if rec_ref else None, fallback_unified_sc, def_rng, def_win)
 
                 if regime_code == "CSI_STAGE_4_HARVEST" or (rem_td is not None and rem_td <= 2):
-                    catchup_advice = "临近兑现收割窗：已跟车准备逢高分批止盈；未跟车不建议追高补仓"
+                    catchup_advice = "临近兑现收割窗：已持有按计划逢高分批止盈；空仓未买者不建议此时追高"
+                elif not (sell_orders or buy_orders):
+                    if is_hk:
+                        catchup_advice = f"今日无调仓指令，已跟单安心持仓；空仓参考目标 {rem:g}%（港股通卖出T+2解锁）"
+                    elif is_etf:
+                        catchup_advice = f"今日无调仓指令，已跟单安心持仓；空仓可限价低吸目标 {rem:g}%"
+                    else:
+                        catchup_advice = f"今日无调仓指令，已跟单安心持仓；空仓参考限价配置 {rem:g}%（不追高）"
                 elif is_hk:
                     catchup_advice = f"已跟车持仓不动；未跟车可通过港股通限价补齐 {rem:g}%（注意卖出资金 T+2 解锁买A股）"
                 elif is_etf:
@@ -3384,6 +3621,7 @@ class PortfolioOrderEngine:
                         "addon_weight_pct": round(addon_w, 1),
                         "target_weight_after_pct": round(rem + addon_w, 1),
                         "ref_amount_100w_wan": round(rem, 1),
+                        "ref_amount_200w_wan": round(rem * 2.0, 2),
                         "catchup_advice": catchup_advice,
                         "entry_date": str(p["entry_date"]),
                         "entry_price": round(epx, 3),
@@ -3404,12 +3642,14 @@ class PortfolioOrderEngine:
                 )
 
         for bo in buy_orders:
-            bo.setdefault("ref_amount_100w_wan", round(float(bo.get("buy_weight_pct") or 0.0), 1))
+            bw_v = float(bo.get("buy_weight_pct") or 0.0)
+            bo.setdefault("ref_amount_100w_wan", round(bw_v, 1))
+            bo.setdefault("ref_amount_200w_wan", round(bw_v * 2.0, 2))
             bo.setdefault("score_basis_label", "全站统一期望口径")
             bo.setdefault("strategy_label", STRATEGY_LABELS_CN.get(str(bo.get("strategy_id") or ""), str(bo.get("strategy_id") or "")))
             bo.setdefault("is_add_on", False)
 
-        # Build concise "if starting with empty cash, top-4 CSI picks" reference plan
+        # Build concise "if starting with empty cash, top-5 conviction CSI picks" reference plan
         fresh_top4_plan: List[Dict[str, Any]] = []
         if in_csi_campaign and regime_code != "CSI_STAGE_4_HARVEST":
             csi_pool = [
@@ -3427,8 +3667,9 @@ class PortfolioOrderEngine:
             csi_pool.sort(key=_rec_score_key, reverse=True)
             top4_src = csi_pool[:CSI_MAX_STOCKS]
             if top4_src:
-                eq_w = round(100.0 / len(top4_src), 1)
+                conv_w4 = _conviction_weight_targets(top4_src, avail_pct=100.0, max_cap_steady=35.0, max_cap_high_vol=25.0)
                 for r in top4_src:
+                    cw4 = round(float(conv_w4.get(str(r["code"])) or (100.0 / len(top4_src))), 1)
                     occ4 = _occupancy_fields(e0_str, "A_SHARE", float(r.get("expected_return_pct") or 2.2), default_tdays=9)
                     sr4 = _score_and_range(r, 82.0, "-8.0% ~ +18.0% (90%区间)", 60.0)
                     mf4 = _extract_modal_fields(r, is_official_default=bool(off_confirmed_all))
@@ -3436,8 +3677,9 @@ class PortfolioOrderEngine:
                         {
                             "code": str(r["code"]),
                             "name": str(r["name"]),
-                            "weight_pct": eq_w,
-                            "ref_amount_100w_wan": eq_w,
+                            "weight_pct": cw4,
+                            "ref_amount_100w_wan": cw4,
+                            "ref_amount_200w_wan": round(cw4 * 2.0, 2),
                             "current_price": float(r.get("current_price") or 0.0),
                             "planned_exit_date": e0_str,
                             **occ4,
@@ -3668,7 +3910,9 @@ class PortfolioOrderEngine:
             "regime_code": regime_code,
             "regime_label": regime_label,
             "is_official_confirmed": is_off_conf_sheet,
-            "max_stocks_limit": CSI_MAX_STOCKS,
+            "max_stocks_limit": CSI_MAX_STOCKS if in_csi_campaign else 5,
+            "reference_capital_wan": REFERENCE_CAPITAL_WAN,
+            "reference_capital_rmb": REFERENCE_CAPITAL_RMB,
             "has_action": has_action,
             "verdict_code": verdict_code,
             "verdict_badge": verdict_badge,

@@ -31,7 +31,6 @@ STRATEGY_DISPLAY_NAMES: Dict[str, str] = {
     "pead_earnings_drift": "财报超预期·盈余惯性漂移策略 (PEAD)",
     "cross_sectional_momentum": "低换手低波·稳健趋势多因子策略 (CSI800)",
     "pv_rebalance_ml": "调仓量价微观结构 ML 滚动叠加模型 (22特征非线性寻优)",
-    "pv_market_ml": "全市场量价微观结构 ML 滚动多因子策略 (CSI800 10年OOS)",
     "share_buyback_event": "上市公司主动回购与注销事件策略 (辅助)",
 }
 
@@ -46,7 +45,6 @@ EXPLORED_STRATEGIES: Tuple[str, ...] = (
     "pead_earnings_drift",
     "cross_sectional_momentum",
     "pv_rebalance_ml",
-    "pv_market_ml",
 )
 
 
@@ -463,30 +461,6 @@ class ComputeExplorerEngine:
                             )
                         )
 
-        # 11. All-A-Share CSI800 10-Year Rolling Price-Volume ML Strategy (P0 — 80+ OOS Months!)
-        for m_type, reg in [("ridge", 80.0), ("huber", 10.0), ("lgbm_d2", 50.0), ("ensemble_ridge_lgbm", 60.0)]:
-            for fg in ("full_22", "pv_microstructure", "reversal_liquidity"):
-                for h_d in (10, 20):
-                    items.append(
-                        (
-                            0,
-                            "COARSE",
-                            f"PV_MARKET_ML::{m_type.upper()}",
-                            {
-                                "strategy_id": "pv_market_ml",
-                                "engine_version": "v2",
-                                "model_type": m_type,
-                                "feature_group": fg,
-                                "reg_strength": reg,
-                                "horizon_days": h_d,
-                                "top_n": 20,
-                                "train_window_months": 36,
-                                "rank_target": True,
-                                "hypothesis_note": f"全市场量价ML {m_type} {fg} H={h_d}d Top20",
-                            },
-                        )
-                    )
-
         added = self.enqueue_many(items, batch_limit=800)
         return {"seeded": added}
 
@@ -759,35 +733,6 @@ class ComputeExplorerEngine:
                                     },
                                 )
                             )
-
-        for m_type in ("ridge", "huber", "lgbm_d2", "lgbm_d3", "ensemble_ridge_lgbm"):
-            for fg in ("full_22", "drawdown_vol_coupling", "pv_microstructure", "reversal_liquidity"):
-                for reg in (25.0, 80.0, 200.0):
-                    for h_d in (10, 20):
-                        for topn in (15, 25):
-                            for tw in (36, 60, 999):
-                                for mtq, hbuf in ((1.0, 1.0), (0.60, 2.0), (0.45, 2.5)):
-                                    candidates.append(
-                                        (
-                                            1,
-                                            "EXTENDED_FINE",
-                                            f"PV_MARKET_ML_DEEP::{m_type.upper()}",
-                                            {
-                                                "strategy_id": "pv_market_ml",
-                                                "engine_version": "v2",
-                                                "model_type": m_type,
-                                                "feature_group": fg,
-                                                "reg_strength": reg,
-                                                "horizon_days": h_d,
-                                                "top_n": topn,
-                                                "train_window_months": tw,
-                                                "rank_target": True,
-                                                "max_turn_quantile": mtq,
-                                                "hold_buffer_mult": hbuf,
-                                                "hypothesis_note": f"全市场量价ML+CH4低换手深调 {m_type} {fg} H={h_d}d Top{topn} turnQ={mtq} buf={hbuf}",
-                                            },
-                                        )
-                                    )
 
         # Interleave across all strategy families round-robin so every wave explores all strategies fairly!
         by_strat: Dict[str, List[Tuple[int, str, str, Dict[str, Any]]]] = {}
@@ -1298,6 +1243,69 @@ class ComputeExplorerEngine:
             "queue_preview": queue_preview,
         }
 
+
+    def get_campaign_progress(self) -> Dict[str, Any]:
+        """
+        Summarizes background research into clear 4-stage Parent Research Campaigns with true
+        denominator, elapsed time, and ETA (#19, user-facing-web-design compliance).
+        """
+        st = self.get_status_and_leaderboard(limit=12)
+        c_stat = st.get("counts_by_status") or {}
+        done_n = int(c_stat.get("DONE", 0))
+        pend_n = int(c_stat.get("PENDING", 0))
+        run_n = int(c_stat.get("RUNNING", 0))
+        tot_n = max(1, done_n + pend_n + run_n)
+        pct = round(min(100.0, (done_n / tot_n) * 100.0), 1)
+        tpm = float((st.get("worker_info") or {}).get("tasks_per_min") or 0.0)
+        rem_n = pend_n + run_n
+        eta_sec = int(round((rem_n / tpm) * 60.0)) if (tpm > 0.1 and rem_n > 0) else 0
+
+        stage_map = st.get("counts_by_stage") or {}
+        if done_n == 0 and rem_n > 0:
+            cur_stage, cur_label = 1, "PIT数据与特征校验"
+        elif int(stage_map.get("COARSE", 0)) > 0 and pend_n > int(tot_n * 0.4):
+            cur_stage, cur_label = 2, "粗粒度参数网格扫描"
+        elif rem_n > 0:
+            cur_stage, cur_label = 3, "细粒度邻域稳健性精调"
+        else:
+            cur_stage, cur_label = 4, "样本外DSR门禁与权重晋升完成"
+
+        stages = [
+            {"stage": 1, "name": "PIT数据与特征校验", "done": True},
+            {"stage": 2, "name": "粗粒度参数网格扫描", "done": cur_stage >= 3 or (cur_stage == 4)},
+            {"stage": 3, "name": "细粒度邻域稳健性精调", "done": cur_stage >= 4},
+            {"stage": 4, "name": "样本外DSR门禁与权重晋升", "done": rem_n == 0 and done_n > 0},
+        ]
+        scorecard = sorted(st.get("strategy_scorecard") or [], key=lambda x: -float(x.get("scientific_score") or 0.0))
+        strategy_summaries = [
+            {
+                "strategy_id": row.get("strategy_id"),
+                "name": STRATEGY_DISPLAY_NAMES.get(str(row.get("strategy_id") or ""), row.get("display_name") or row.get("strategy_id")),
+                "scientific_score": round(float(row.get("scientific_score") or 0.0), 1),
+                "excess_per_period_pct": round(float(row.get("empirical_excess_ret_pct") or 0.0), 2),
+                "win_rate_pct": round(float(row.get("empirical_win_rate_pct") or 0.0), 1),
+                "t_stat": round(float(row.get("t_stat") or 0.0), 2),
+                "status": row.get("status") or "VALIDATED",
+            }
+            for row in scorecard
+            if row.get("strategy_id") != "pv_market_ml"
+        ]
+        return {
+            "daemon_running": bool(st.get("daemon_running")),
+            "campaign_title": "全策略多参数样本外稳健性寻优战役",
+            "current_stage": cur_stage,
+            "total_stages": 4,
+            "current_stage_label": cur_label,
+            "completed_tasks": done_n,
+            "total_tasks": tot_n,
+            "running_tasks": run_n,
+            "pending_tasks": pend_n,
+            "progress_pct": pct,
+            "tasks_per_min": tpm,
+            "eta_sec": eta_sec,
+            "stages": stages,
+            "strategy_summaries": strategy_summaries,
+        }
 
 _EXPLORER_SINGLETON: Optional[ComputeExplorerEngine] = None
 

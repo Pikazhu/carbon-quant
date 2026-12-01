@@ -7,6 +7,7 @@ system:
   timezone: "Asia/Shanghai"
 
 llm:
+  enable_web_llm: false
   default_profile: "default"
   default_model: "gpt-6.2-sol"
   cc_switch_db_auto_discover: true

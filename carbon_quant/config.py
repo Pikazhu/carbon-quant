@@ -171,6 +171,27 @@ class AppSettings:
             self.raw.get("llm", {}).get("default_model", "gpt-6.2-sol"),
         )
 
+    @property
+    def enable_web_llm(self) -> bool:
+        env_v = os.environ.get("CARBON_ENABLE_WEB_LLM", "").strip().lower()
+        if env_v in ("1", "true", "yes", "on"):
+            return True
+        if env_v in ("0", "false", "no", "off"):
+            return False
+        return bool(self.raw.get("llm", {}).get("enable_web_llm", False))
+
+    @property
+    def admin_token(self) -> str:
+        return os.environ.get("CARBON_ADMIN_TOKEN", "").strip()
+
+    @staticmethod
+    def mask_public_llm_status(enable_web_llm: bool) -> Dict[str, Any]:
+        return {
+            "enabled": bool(enable_web_llm),
+            "mode": "internal_only" if not enable_web_llm else "web_enabled",
+            "profiles": [],
+        }
+
     def load_llm_profiles(self) -> Dict[str, LLMProfile]:
         profiles: Dict[str, LLMProfile] = {}
 

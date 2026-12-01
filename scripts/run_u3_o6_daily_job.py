@@ -36,12 +36,17 @@ def main() -> None:
     args = parser.parse_args()
 
     t0 = time.time()
-    # 0. Sync latest official TDX daily packs into var/data/daily/*.parquet so 12-yr warehouse stays 100% up-to-date
+    # 0. Sync latest official TDX daily packs + EM PIT fundamental/minefield tables into var/data
     try:
         tdx_sync = get_data_hub().sync_var_daily_from_tdx()
         print(f"[TDX->var Daily Sync] {json.dumps(tdx_sync, ensure_ascii=False)}", flush=True)
     except Exception as exc:
         print(f"[TDX->var Daily Sync Warning] {exc}", flush=True)
+    try:
+        em_sync = get_data_hub().sync_em_pit_tables(max_pages_per_table=5)
+        print(f"[EM PIT Daily Sync] {json.dumps(em_sync, ensure_ascii=False)}", flush=True)
+    except Exception as exc:
+        print(f"[EM PIT Daily Sync Warning] {exc}", flush=True)
 
     strat = get_u3_midsmall_strategy()
     if args.force_refit or not strat.bundle_path.exists():

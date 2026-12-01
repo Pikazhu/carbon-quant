@@ -74,10 +74,10 @@ class FactorLibrary:
         <= 15%: ceil to nearest 1%; (15%, 80%]: ceil to nearest 10%; > 80%: 100%.
         """
         r = max(0.01, min(1.0, float(raw_float_ratio)))
-        if r <= 0.15:
-            return min(0.15, np.ceil(r * 100.0) / 100.0)
-        if r <= 0.80:
-            return min(0.80, np.ceil(r * 10.0) / 10.0)
+        if r <= 0.15 + 1e-9:
+            return min(0.15, float(np.ceil(round(r * 100.0, 9))) / 100.0)
+        if r <= 0.80 + 1e-9:
+            return min(0.80, float(np.ceil(round(r * 10.0, 9))) / 10.0)
         return 1.0
 
     @classmethod

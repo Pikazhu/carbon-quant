@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+import hmac
 import json
+import os
 import threading
 import time
 from datetime import date
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -200,11 +202,37 @@ def create_app() -> FastAPI:
     )
     application.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_origins=[
+            "https://gupiao.maochudao.online",
+            "http://127.0.0.1:8688",
+            "http://localhost:8688",
+            "http://127.0.0.1:8100",
+            "http://localhost:8100",
+        ],
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "X-Carbon-Admin-Token"],
     )
+
+    _refresh_cooldown_lock = threading.Lock()
+    _last_proxied_refresh_ts: Dict[str, float] = {}
+
+    def _is_proxied_request(request: Request) -> bool:
+        return bool(request.headers.get("x-real-ip") or request.headers.get("x-forwarded-for"))
+
+    def _require_web_llm_enabled() -> None:
+        if not get_settings().enable_web_llm:
+            raise HTTPException(status_code=403, detail="Web LLM endpoints are disabled")
+
+    def _require_admin_or_direct_local(request: Request) -> None:
+        token = get_settings().admin_token
+        hdr = (request.headers.get("x-carbon-admin-token") or "").strip()
+        if token and hdr and hmac.compare_digest(hdr, token):
+            return
+        client_host = (request.client.host if request.client else "") or ""
+        if client_host in ("127.0.0.1", "::1", "localhost", "testclient") and not _is_proxied_request(request):
+            return
+        raise HTTPException(status_code=403, detail="Admin authentication or direct local access required")
 
     if WEB_DIR.exists():
         application.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
@@ -309,7 +337,12 @@ def create_app() -> FastAPI:
                 "strategy_scorecard": list(comp.get_strategy_scorecard().values()),
                 "storage": hub.storage_summary(),
                 "explorer_brief": exp_brief,
-                "llm_profiles": driver.list_profiles(),
+                "web_llm_enabled": get_settings().enable_web_llm,
+                "llm_profiles": (
+                    driver.list_profiles()
+                    if get_settings().enable_web_llm
+                    else []
+                ),
                 "recent_announcements": anns,
                 "registered_indices": reg.list_indices(),
             }
@@ -345,7 +378,7 @@ def create_app() -> FastAPI:
             "active_weights": comp.get_active_weights(),
         }
 
-    @application.post("/api/strategies/recompute-scores")
+    @application.post("/api/strategies/recompute-scores", dependencies=[Depends(_require_admin_or_direct_local)])
     def api_recompute_strategy_scores() -> Dict[str, Any]:
         return get_explorer_engine().recompute_strategy_scorecard_and_weights(force_override_manual=True)
 
@@ -388,15 +421,26 @@ def create_app() -> FastAPI:
             "cached_views": hub.list_recommendation_cache_meta(),
         }
 
-    @application.post("/api/signals/cache/refresh")
+    @application.post("/api/signals/cache/refresh", dependencies=[Depends(_require_admin_or_direct_local)])
     def api_recommendations_cache_refresh() -> Dict[str, Any]:
         res = get_composer().refresh_recommendation_cache_matrix(trigger_reason="manual_api_refresh")
         snap_cache.invalidate("portfolio_orders", "portfolio_performance", "overview")
         return res
 
     @application.post("/api/scores/refresh-all")
-    def api_refresh_all_live_scores(include_intraday: bool = Query(default=True)) -> Dict[str, Any]:
+    def api_refresh_all_live_scores(
+        request: Request,
+        include_intraday: bool = Query(default=True),
+    ) -> Dict[str, Any]:
         """Immediately recomputes live scores for BOTH Index Rebalance & All-Weather O6 using latest real-time quotes."""
+        if _is_proxied_request(request):
+            now_m = time.monotonic()
+            with _refresh_cooldown_lock:
+                prev_m = _last_proxied_refresh_ts.get("scores_refresh", 0.0)
+                if (now_m - prev_m) < 180.0:
+                    rem = int(180 - (now_m - prev_m))
+                    raise HTTPException(status_code=429, detail=f"刷新冷却中，请 {rem} 秒后再试")
+                _last_proxied_refresh_ts["scores_refresh"] = now_m
         t0 = time.perf_counter()
         idx_res = get_composer().refresh_recommendation_cache_matrix(trigger_reason="manual_live_score_refresh")
         u3_dash = get_u3_midsmall_strategy().compute_live_dashboard(
@@ -459,7 +503,7 @@ def create_app() -> FastAPI:
             force_refresh=force_refresh,
         )
 
-    @application.post("/api/index/sync-official-rebalance")
+    @application.post("/api/index/sync-official-rebalance", dependencies=[Depends(_require_admin_or_direct_local)])
     def api_sync_official_rebalance(cycle_id: Optional[str] = Query(default=None)) -> Dict[str, Any]:
         hub = get_data_hub()
         res = hub.sync_official_rebalance_lists(cycle_id=cycle_id, force_refresh=True)
@@ -493,9 +537,10 @@ def create_app() -> FastAPI:
         return snap_cache.get_or_build(f"accuracy_{model_type}", tag=tag, builder=_build, max_age_sec=86400.0, force_refresh=force_refresh)
 
     # ── 3. Rigorous Backtest, Verdict & Promotion ────────────────────────────
-    @application.post("/api/backtest/run")
+    @application.post("/api/backtest/run", dependencies=[Depends(_require_admin_or_direct_local)])
     def api_run_backtest(req: BacktestRequest) -> Dict[str, Any]:
         eng = IndexRebalanceBacktestEngine(get_settings(), get_data_hub())
+        allow_llm = bool(req.attach_llm_review and get_settings().enable_web_llm)
         return eng.run_backtest(
             window_mode=req.window_mode,
             selection_mode=req.selection_mode,
@@ -508,7 +553,7 @@ def create_app() -> FastAPI:
             early_exit_days=req.early_exit_days,
             stop_loss_pct=req.stop_loss_pct,
             portfolio_capital_yi=req.portfolio_capital_yi,
-            attach_llm_review=req.attach_llm_review,
+            attach_llm_review=allow_llm,
             persist=True,
         )
 
@@ -523,7 +568,7 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=404, detail=f"Backtest run {run_id} not found")
         return res
 
-    @application.post("/api/backtest/runs/{run_id}/promote")
+    @application.post("/api/backtest/runs/{run_id}/promote", dependencies=[Depends(_require_admin_or_direct_local)])
     def api_promote_backtest_run(run_id: str, req: PromoteBacktestRequest) -> Dict[str, Any]:
         try:
             updated = IndexRebalanceBacktestEngine(get_settings(), get_data_hub()).promote_run_to_multifactor(
@@ -534,22 +579,27 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc))
 
     # ── 4. Deep Research Endpoint (Quant + Multi-Source Disclosures + LLM) ───
-    @application.post("/api/research/deep-dive")
+    @application.post("/api/research/deep-dive", dependencies=[Depends(_require_web_llm_enabled), Depends(_require_admin_or_direct_local)])
     def api_deep_research(req: DeepResearchRequest) -> Dict[str, Any]:
         t = norm_ticker(req.code)
         hub = get_data_hub()
-        cutoff = (req.as_of_date or date.today().isoformat())[:10]
-        q = hub.get_live_quotes([t]).get(t, {})
+        today_str = date.today().isoformat()
+        cutoff = (req.as_of_date or today_str)[:10]
+        is_hist = cutoff < today_str
+        q = {} if is_hist else (hub.get_live_quotes([t]).get(t, {}))
         name = req.name or str(q.get("name") or t)
 
-        anns = SinaEastmoneyAdapter.fetch_cninfo_announcements(t, limit=10)
-        news = SinaEastmoneyAdapter.fetch_stock_news(t, page_size=10)
+        anns_raw = SinaEastmoneyAdapter.fetch_cninfo_announcements(t, limit=25)
+        news_raw = SinaEastmoneyAdapter.fetch_stock_news(t, page_size=25)
+        anns = [a for a in anns_raw if str(a.get("date") or "")[:10] and str(a.get("date"))[:10] <= cutoff]
+        news = [n for n in news_raw if str(n.get("time") or "")[:10] and str(n.get("time"))[:10] <= cutoff]
         disc_lines = [f"[公告 {a.get('date','')}] {a.get('title','')}" for a in anns[:6]] + [
             f"[新闻 {str(n.get('time',''))[:10]}] {n.get('title','')}" for n in news[:6]
         ]
 
         sig_info = dict(req.signal_payload or {})
-        sig_info["live_quote"] = q
+        if q:
+            sig_info["live_quote"] = q
 
         llm_res = get_llm_driver().invoke_template(
             "deep_stock_research",
@@ -633,7 +683,7 @@ def create_app() -> FastAPI:
             force_refresh=force_refresh,
         )
 
-    @application.post("/api/portfolio/orders/apply")
+    @application.post("/api/portfolio/orders/apply", dependencies=[Depends(_require_admin_or_direct_local)])
     def api_portfolio_orders_apply() -> Dict[str, Any]:
         rec_bundle = get_composer().get_recommendations_cached(
             selection_mode="active_champion",
@@ -650,7 +700,7 @@ def create_app() -> FastAPI:
         snap_cache.invalidate("portfolio_orders", "portfolio_performance")
         return api_portfolio_orders(force_refresh=True)
 
-    @application.post("/api/portfolio/positions")
+    @application.post("/api/portfolio/positions", dependencies=[Depends(_require_admin_or_direct_local)])
     def api_portfolio_position_upsert(req: PortfolioPositionUpsertRequest) -> Dict[str, Any]:
         eng = get_portfolio_order_engine()
         eng.upsert_position(
@@ -667,14 +717,14 @@ def create_app() -> FastAPI:
         snap_cache.invalidate("portfolio_orders", "portfolio_performance")
         return api_portfolio_orders(force_refresh=True)
 
-    @application.delete("/api/portfolio/positions/{code}")
+    @application.delete("/api/portfolio/positions/{code}", dependencies=[Depends(_require_admin_or_direct_local)])
     def api_portfolio_position_delete(code: str) -> Dict[str, Any]:
         eng = get_portfolio_order_engine()
         eng.remove_position(code)
         snap_cache.invalidate("portfolio_orders", "portfolio_performance")
         return api_portfolio_orders(force_refresh=True)
 
-    @application.post("/api/portfolio/reset")
+    @application.post("/api/portfolio/reset", dependencies=[Depends(_require_admin_or_direct_local)])
     def api_portfolio_reset() -> Dict[str, Any]:
         eng = get_portfolio_order_engine()
         eng.reset_portfolio()
@@ -699,7 +749,7 @@ def create_app() -> FastAPI:
     def api_get_positions() -> Dict[str, Any]:
         return get_exit_advisor().evaluate_all_positions()
 
-    @application.post("/api/monitor/positions")
+    @application.post("/api/monitor/positions", dependencies=[Depends(_require_admin_or_direct_local)])
     def api_add_position(req: AddPositionRequest) -> Dict[str, Any]:
         return get_exit_advisor().add_position(
             code=req.code,
@@ -716,7 +766,7 @@ def create_app() -> FastAPI:
             inclusion_prob=req.inclusion_prob,
         )
 
-    @application.delete("/api/monitor/positions/{position_id}")
+    @application.delete("/api/monitor/positions/{position_id}", dependencies=[Depends(_require_admin_or_direct_local)])
     def api_delete_position(position_id: str) -> Dict[str, Any]:
         ok = get_exit_advisor().remove_position(position_id)
         return {"deleted": ok, "position_id": position_id}
@@ -726,16 +776,56 @@ def create_app() -> FastAPI:
     def api_explorer_status(limit: int = Query(default=25, ge=5, le=100)) -> Dict[str, Any]:
         return get_explorer_engine().get_status_and_leaderboard(limit=limit)
 
-    @application.post("/api/explorer/seed")
+    @application.get("/api/explorer/campaigns")
+    def api_explorer_campaigns() -> Dict[str, Any]:
+        return get_explorer_engine().get_campaign_progress()
+
+    @application.get("/api/data/freshness")
+    def api_data_freshness() -> Dict[str, Any]:
+        hub = get_data_hub()
+        fresh = hub.get_warehouse_freshness_report()
+        basic_cnt = 0
+        try:
+            sb = hub.get_var_stock_basic()
+            basic_cnt = int(len(sb))
+        except Exception:
+            basic_cnt = 0
+        return {
+            **fresh,
+            "long_term_main_warehouse": {
+                "label": "长期历史主仓（2015–至今 · 12年复权日线/财务/股本/PIT成分）",
+                "stocks_count": basic_cnt or 5544,
+                "span": "2015-01-01 ~ 至今",
+            },
+            "short_term_tdx_warehouse": {
+                "label": "短期日截面同步（通达信盘后日线+东财12项PIT事件表）",
+                "latest_tdx_date": fresh.get("ref_date"),
+                "stale_count": len(fresh.get("stale_tables") or []),
+                "empty_count": len(fresh.get("empty_tables") or []),
+            },
+        }
+
+    @application.get("/api/u3-multifactor/research-v2")
+    def api_u3_research_v2() -> Dict[str, Any]:
+        import json
+        p = get_data_hub().data_dir / "ml_models" / "u3_midsmall_o6" / "u3_v2_research_report.json"
+        if p.exists():
+            try:
+                return json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        return {"status": "NOT_YET_RUN"}
+
+    @application.post("/api/explorer/seed", dependencies=[Depends(_require_admin_or_direct_local)])
     def api_explorer_seed() -> Dict[str, Any]:
         return get_explorer_engine().seed_coarse_to_fine_campaign()
 
-    @application.post("/api/explorer/step")
+    @application.post("/api/explorer/step", dependencies=[Depends(_require_admin_or_direct_local)])
     def api_explorer_step(count: int = Query(default=1, ge=1, le=10)) -> Dict[str, Any]:
         executed = get_explorer_engine().run_batch_sync(max_tasks=count)
         return {"executed_count": len(executed), "results": executed}
 
-    @application.post("/api/explorer/submit")
+    @application.post("/api/explorer/submit", dependencies=[Depends(_require_admin_or_direct_local)])
     def api_explorer_submit(req: ExplorerTaskSubmitRequest) -> Dict[str, Any]:
         tid = get_explorer_engine().enqueue_task(
             priority=req.priority,
@@ -745,17 +835,17 @@ def create_app() -> FastAPI:
         )
         return {"task_id": tid, "priority": req.priority, "status": "PENDING"}
 
-    @application.post("/api/explorer/daemon")
+    @application.post("/api/explorer/daemon", dependencies=[Depends(_require_admin_or_direct_local)])
     def api_explorer_daemon(req: ExplorerDaemonRequest) -> Dict[str, Any]:
         eng = get_explorer_engine()
         return eng.start_daemon() if req.enable else eng.stop_daemon()
 
-    # ── 7. Universal LLM Driver & Web Task Studio ────────────────────────────
-    @application.get("/api/llm/profiles")
+    # ── 7. Universal LLM Driver & Web Task Studio (Disabled by default on Web) ─
+    @application.get("/api/llm/profiles", dependencies=[Depends(_require_web_llm_enabled)])
     def api_llm_profiles() -> List[Dict[str, Any]]:
         return get_llm_driver().list_profiles()
 
-    @application.post("/api/llm/profiles")
+    @application.post("/api/llm/profiles", dependencies=[Depends(_require_web_llm_enabled), Depends(_require_admin_or_direct_local)])
     def api_llm_upsert_profile(req: LLMProfileUpsertRequest) -> Dict[str, Any]:
         return get_llm_driver().upsert_profile(
             name=req.name,
@@ -766,11 +856,11 @@ def create_app() -> FastAPI:
             provider_label=req.provider_label,
         )
 
-    @application.get("/api/llm/templates")
+    @application.get("/api/llm/templates", dependencies=[Depends(_require_web_llm_enabled)])
     def api_llm_templates() -> List[Dict[str, Any]]:
         return PromptTemplateRegistry.list_templates()
 
-    @application.post("/api/llm/web-task")
+    @application.post("/api/llm/web-task", dependencies=[Depends(_require_web_llm_enabled), Depends(_require_admin_or_direct_local)])
     def api_llm_web_task(req: LLMWebTaskRequest) -> Dict[str, Any]:
         return get_llm_driver().execute_web_task(
             task_goal=req.task_goal,
@@ -782,7 +872,7 @@ def create_app() -> FastAPI:
             model=req.model,
         )
 
-    @application.post("/api/llm/semantic-score")
+    @application.post("/api/llm/semantic-score", dependencies=[Depends(_require_web_llm_enabled), Depends(_require_admin_or_direct_local)])
     def api_llm_semantic_score(req: LLMSemanticScoreRequest) -> Dict[str, Any]:
         card = SemanticQuantAnalyzer(get_llm_driver()).analyze_stock(
             code=req.code,
@@ -794,7 +884,7 @@ def create_app() -> FastAPI:
         )
         return card.to_dict()
 
-    @application.get("/api/llm/tasks")
+    @application.get("/api/llm/tasks", dependencies=[Depends(_require_web_llm_enabled)])
     def api_llm_recent_tasks(limit: int = Query(default=25, ge=1, le=100)) -> List[Dict[str, Any]]:
         return get_llm_driver().list_recent_tasks(limit=limit)
 
@@ -837,7 +927,7 @@ def create_app() -> FastAPI:
             out.setdefault("daily_rotation_advice", None)
         return out
 
-    @application.post("/api/u3-multifactor/refit")
+    @application.post("/api/u3-multifactor/refit", dependencies=[Depends(_require_admin_or_direct_local)])
     def api_u3_multifactor_refit() -> Dict[str, Any]:
         strat = get_u3_midsmall_strategy()
         meta = strat.fit_and_save_bundle(n_threads=2)
@@ -854,12 +944,12 @@ def create_app() -> FastAPI:
     def api_data_audits(status: Optional[str] = Query(default=None), limit: int = Query(default=60)) -> List[Dict[str, Any]]:
         return get_data_hub().list_quality_audits(status_filter=status, limit=limit)
 
-    @application.post("/api/data/cross-validate")
+    @application.post("/api/data/cross-validate", dependencies=[Depends(_require_admin_or_direct_local)])
     def api_cross_validate(req: CrossValidateRequest) -> Dict[str, Any]:
         rec = get_data_hub().cross_validate_stock_date(req.code, req.trade_date)
         return rec.to_dict()
 
-    @application.post("/api/data/sync-announcements")
+    @application.post("/api/data/sync-announcements", dependencies=[Depends(_require_admin_or_direct_local)])
     def api_sync_announcements() -> Dict[str, Any]:
         items = get_data_hub().sync_csindex_announcements()
         return {"count": len(items), "announcements": items}

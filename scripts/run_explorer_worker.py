@@ -321,6 +321,11 @@ def main() -> None:
                 try:
                     tdx_sync = hub.sync_var_daily_from_tdx()
                     print(f"[CarbonQuant Parallel Explorer] 16:20 TDX->var daily sync: {tdx_sync}", flush=True)
+                    try:
+                        em_sync = hub.sync_em_pit_tables(max_pages_per_table=5)
+                        print(f"[CarbonQuant Parallel Explorer] 16:20 EM PIT sync: {em_sync}", flush=True)
+                    except Exception as em_exc:
+                        print(f"[CarbonQuant Parallel Explorer] 16:20 EM PIT sync warning: {em_exc}", flush=True)
                     hub.sync_csindex_announcements()
                     hub.get_index_etf_aum(force_refresh=True)
                     get_index_weight_monitor().get_weight_adjustment_radar(force_refresh=True)

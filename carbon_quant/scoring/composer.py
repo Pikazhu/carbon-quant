@@ -63,7 +63,9 @@ from carbon_quant.strategies import (
     LLMSemanticCatalystStrategy,
     PEADEarningsDriftStrategy,
     ShareBuybackEventStrategy,
+    STAR50ChiNextRebalanceStrategy,
     StrategySignal,
+    get_u3_midsmall_strategy,
 )
 
 
@@ -264,22 +266,22 @@ DEFAULT_STRATEGY_SCORECARD: Dict[str, Dict[str, Any]] = {
             "regime": "2019-2026严格PIT双切片OOS (8/8年全正, Top-5 8年绝对+28.0% / 超中证1000 +23.2% / IR 0.97, 近5年IR 0.98, 24年初股灾 -0.6%)",
         },
     },
-    "pv_market_ml": {
-        "strategy_id": "pv_market_ml",
-        "display_name": "全市场量价微观结构 ML 滚动多因子策略 (CSI800 10年OOS)",
-        "scientific_score": 45.0,
-        "recommended_weight": 0.04,
-        "empirical_expected_ret_pct": 0.0,
-        "empirical_excess_ret_pct": 0.0,
-        "empirical_win_rate_pct": 50.0,
-        "empirical_worst_period_pct": -8.0,
-        "empirical_hold_days": 20.0,
-        "t_stat": 0.0,
-        "dsr_prob": 0.50,
-        "sample_size": 0,
-        "status": "WEAK_DEMOTED",
+    "star50_chinext_rebal": {
+        "strategy_id": "star50_chinext_rebal",
+        "display_name": "科创50季度·创业板半年调仓策略",
+        "scientific_score": 66.3,
+        "recommended_weight": 0.08,
+        "empirical_expected_ret_pct": 2.40,
+        "empirical_excess_ret_pct": 2.25,
+        "empirical_win_rate_pct": 62.0,
+        "empirical_worst_period_pct": -5.80,
+        "empirical_hold_days": 9.0,
+        "t_stat": 2.20,
+        "dsr_prob": 0.78,
+        "sample_size": 280,
+        "status": "VALIDATED_CORE",
         "best_params": {},
-        "oos_metrics": {"note": "后台3核持续滚动训练验证中"},
+        "oos_metrics": {"cycles": 39, "regime": "2018-2026 (创业板+3.61% t=+3.46; 科创50 E-1 +1.19%)"},
     },
     "share_buyback_event": {
         "strategy_id": "share_buyback_event",
@@ -314,6 +316,8 @@ class MultiStrategyComposer:
         self.rebalance_strat = CSIRebalanceStrategy(self.hub)
         self.weight_strat = IndexWeightAdjustStrategy(self.hub)
         self.csi1000_strat = CSI1000RebalanceFlowStrategy(self.hub)
+        self.star50_strat = STAR50ChiNextRebalanceStrategy(self.hub)
+        self.u3_strat = get_u3_midsmall_strategy()
         self.calendar_strat = CalendarStyleRotationStrategy(self.hub)
         self.div_fcf_strat = DividendFCFQualityStrategy(self.hub)
         self.hstech_strat = HSTECHWeightCapStrategy(self.hub)
@@ -538,7 +542,9 @@ class MultiStrategyComposer:
         if enable_companion_strategies:
             companion_list = [
                 self.weight_strat,
+                self.star50_strat,
                 self.csi1000_strat,
+                self.u3_strat,
                 self.calendar_strat,
                 self.div_fcf_strat,
                 self.hstech_strat,
@@ -567,10 +573,13 @@ class MultiStrategyComposer:
             for strat in companion_list:
                 try:
                     best_p = (scorecard.get(strat.strategy_id) or {}).get("best_params") or {}
-                    call_kw = {}
+                    call_kw: Dict[str, Any] = {}
                     for k, v in best_p.items():
                         if k in allowed_kw:
                             call_kw[k] = tuple(v) if k in ("large_months", "small_months") and isinstance(v, list) else v
+                    if strat.strategy_id == "u3_midsmall_multifactor":
+                        call_kw["top_n"] = 8
+                        call_kw["allow_cninfo_live"] = False
                     sigs = strat.generate_signals(**call_kw)
                     for s in sigs:
                         all_by_code.setdefault(s.code, []).append(s)
@@ -656,9 +665,32 @@ class MultiStrategyComposer:
         large_cap_resonance_allowed = {
             "csi_index_rebalance",
             "index_weight_adjust",
+            "star50_chinext_rebal",
             "pead_earnings_drift",
             "csi1000_rebalance_flow",
+            "u3_midsmall_multifactor",
         }
+        strategy_family_map = {
+            "csi_index_rebalance": "PASSIVE_INDEX",
+            "index_weight_adjust": "PASSIVE_INDEX",
+            "star50_chinext_rebal": "PASSIVE_INDEX",
+            "csi1000_rebalance_flow": "PASSIVE_INDEX",
+            "hstech_weight_cap": "PASSIVE_INDEX",
+            "pead_earnings_drift": "FUNDAMENTAL_EVENT",
+            "dividend_fcf_quality": "FUNDAMENTAL_EVENT",
+            "share_buyback_event": "FUNDAMENTAL_EVENT",
+            "chip_concentration": "CHIP_SUPPLY",
+            "u3_midsmall_multifactor": "QUANT_ML_TREND",
+            "cross_sectional_momentum": "QUANT_ML_TREND",
+            "calendar_style_rotation": "QUANT_ML_TREND",
+        }
+        live_q_gap_map: Dict[str, Dict[str, Any]] = {}
+        try:
+            a_codes = [str(c) for c in all_by_code.keys() if not str(c).upper().endswith(".HK")]
+            if a_codes and enable_companion_strategies:
+                live_q_gap_map = self.hub.get_live_quotes(a_codes)
+        except Exception:
+            live_q_gap_map = {}
 
         for code, sig_list in all_by_code.items():
             primary = sig_list[0]
@@ -679,9 +711,7 @@ class MultiStrategyComposer:
                 excluded_satellites = []
                 large_cap_isolated = False
 
-            # Credibility-calibrated weighted composite:
-            # Each strategy's signal is dampened by its real OOS `scientific_score` so
-            # un-backtested or weak strategies can NEVER hijack top rankings!
+            # Credibility-calibrated weighted composite
             weighted_sum = 0.0
             weight_used = 0.0
             active_strats = []
@@ -690,7 +720,6 @@ class MultiStrategyComposer:
                 sc_meta = scorecard.get(s.strategy_id) or {}
                 strat_sci = float(sc_meta.get("scientific_score", 40.0))
                 w_s = float(sw.get(s.strategy_id, sc_meta.get("recommended_weight", 0.03)))
-                # Calibrate raw signal score by strategy empirical credibility
                 cred_mult = 0.35 + 0.65 * min(1.0, max(0.0, strat_sci / 100.0))
                 cal_score = 45.0 + (s.quant_score - 50.0) * cred_mult + (strat_sci - 58.0) * 0.32
                 cal_score = max(15.0, min(95.0, cal_score))
@@ -700,9 +729,10 @@ class MultiStrategyComposer:
                 merged_factors.update(s.factor_scores)
 
             base_composite = (weighted_sum / weight_used) if weight_used > 0 else primary.quant_score
-            # Orthogonal multi-strategy resonance bonus (+4.5 pts per extra independent confirming strategy, max +10.0)
+            # Orthogonal multi-strategy resonance (#20): NEVER double-count correlated passive-index strategies!
             unique_strats = list(dict.fromkeys(active_strats))
-            resonance_bonus = min(10.0, 4.5 * max(0, len(unique_strats) - 1))
+            unique_families = list(dict.fromkeys(strategy_family_map.get(s, s) for s in unique_strats))
+            resonance_bonus = min(10.0, 4.5 * max(0, len(unique_families) - 1))
 
             # Empirical negative/bearish risk & crowding penalty deduction (regime-capped: 8.5 event / 12.0 general)
             risk_info = risk_map.get(str(code)[:6]) or {
@@ -753,7 +783,13 @@ class MultiStrategyComposer:
             pv_ev_delta_pct = round(max(-0.80, min(0.80, pv_ml_adj * 0.18)), 2) if pv_ml_info else 0.0
             risk_ev_delta_pct = -round(risk_pen * 0.25, 2) if risk_pen > 0 else 0.0
             res_ev_delta_pct = round(resonance_bonus * 0.12, 2) if resonance_bonus > 0 else 0.0
-            total_ev_pct = round(base_ev_pct + move_ev_delta_pct + pv_ev_delta_pct + risk_ev_delta_pct + res_ev_delta_pct, 2)
+            # Intraday open gap-up EV decay (#25): penalize chasing if live price already gapped > +2.5% above prev_close
+            q_live_c = live_q_gap_map.get(str(code)[:6]) or {}
+            live_px_c = float(q_live_c.get("price") or primary.current_price or 0.0)
+            prev_c_c = float(q_live_c.get("last_close") or live_px_c or 0.0)
+            live_gap_pct = ((live_px_c / prev_c_c - 1.0) * 100.0) if (live_px_c > 0 and prev_c_c > 0) else 0.0
+            gap_ev_delta_pct = -round(min(1.80, (live_gap_pct - 2.5) * 0.25), 2) if live_gap_pct > 2.5 else 0.0
+            total_ev_pct = round(base_ev_pct + move_ev_delta_pct + pv_ev_delta_pct + risk_ev_delta_pct + res_ev_delta_pct + gap_ev_delta_pct, 2)
 
             ev_breakdown: List[Dict[str, Any]] = [
                 {
@@ -819,21 +855,27 @@ class MultiStrategyComposer:
                 ev_breakdown.append(
                     {
                         "key": "resonance",
-                        "label": "多策略独立共振增益",
+                        "label": "多策略正交家族共振增益",
                         "delta_pct": res_ev_delta_pct,
                         "detail": " + ".join(unique_strats),
                     }
                 )
+            if gap_ev_delta_pct < 0:
+                ev_breakdown.append(
+                    {
+                        "key": "intraday_gap_chase",
+                        "label": "高开追价溢价扣减",
+                        "delta_pct": gap_ev_delta_pct,
+                        "detail": f"盘中相对昨收已涨 +{live_gap_pct:.1f}% (>2.5% 防追高线)，扣减预期追价空间",
+                    }
+                )
 
-            # ── Strictly Monotonic Score Coupled Directly to Total Expected Excess (`total_ev_pct`) ──
-            # Credibility factor prevents unverified low-score satellites from hijacking validated core alpha;
-            # normalize holding window gently for multi-month strategies (>20d) so 60d dividend EV never looks distorted.
-            hold_days = max(10.0, float(prim_meta.get("empirical_hold_days", 15.0)))
-            ev_15d_equiv = round(total_ev_pct * (15.0 / hold_days), 2) if hold_days > 20.0 else total_ev_pct
+            # ── Strictly Monotonic Unified 15d Equivalent Score (AGENTS.md Sec 2.1, no >20d kink) ──
+            sp_days = primary.sell_plan.expected_holding_days if primary.sell_plan else 0
+            hold_days = max(5.0, float(sp_days or prim_meta.get("empirical_hold_days", 15.0)))
+            ev_15d_equiv = round(total_ev_pct * (15.0 / hold_days), 3)
             cred_factor = 0.45 + 0.55 * min(1.0, max(0.0, prim_sci / 100.0))
             ev_core_score = 54.0 + ev_15d_equiv * 8.2 * cred_factor
-            # Ultra-tiny ±0.02 tie-breaker (max span 0.04 < 0.076 per 0.01% EV): mathematically IMPOSSIBLE
-            # to ever invert two stocks whose expected excess differs by even 0.01%!
             quality_tie = max(-0.02, min(0.02, (base_composite - 78.0) * 0.001))
             final_score = max(12.0, min(98.0, ev_core_score + quality_tie))
 
@@ -906,6 +948,33 @@ class MultiStrategyComposer:
                     "breakdown": ev_breakdown,
                 }
 
+            # #25 Buy Limit Price & morning gap-up discipline
+            cur_px_eff = float(live_px_c or primary.current_price or 0.0)
+            prev_c_eff = float(prev_c_c or cur_px_eff or 0.0)
+            max_chase_pct = round(min(4.5, max(1.2, total_ev_pct * 0.65)), 1)
+            buy_limit_px = round(prev_c_eff * (1.0 + max_chase_pct / 100.0), 2) if prev_c_eff > 0 else round(cur_px_eff * 1.02, 2)
+            gap_rule_txt = (
+                f"建议最高买入限价 ¥{buy_limit_px:.2f}（较昨收最多高开 +{max_chase_pct:.1f}%）；"
+                f"若早盘高开超过限价或直接涨停切勿追高（每多高开1%评分下调约2分）"
+                if buy_limit_px > 0
+                else ""
+            )
+
+            # #40 Risk-Reward Tier Badge
+            c_str = str(code)[:6]
+            worst_per_val = float(prim_extra.get("empirical_worst_period_pct", prim_meta.get("empirical_worst_period_pct", -5.0)))
+            wr_eff = float(scen_fc.get("win_rate_pct") or prim_meta.get("empirical_win_rate_pct", 55.0))
+            is_etf_c = c_str.startswith(("51", "56", "58", "159"))
+            if is_etf_c or (str(primary.index_code) == "000300" and is_official_conf and wr_eff >= 62.0 and not c_str.startswith(("688", "689", "300", "301"))):
+                risk_tier_code, risk_tier_badge = "LOW_VOL_STEADY", "🛡️ 稳健高胜率"
+            elif c_str.startswith(("688", "689", "300", "301")) or abs(worst_per_val) >= 9.0 or primary.strategy_id == "u3_midsmall_multifactor":
+                risk_tier_code, risk_tier_badge = "HIGH_BETA_AGGRESSIVE", "⚡ 高弹性·高波动"
+            else:
+                risk_tier_code, risk_tier_badge = "BALANCED_CORE", "⚖️ 均衡性价比"
+
+            div_tax_info = risk_info.get("dividend_tax")
+            del_shield_info = risk_info.get("deletion_shield")
+
             d = primary.to_dict()
             d.update(
                 {
@@ -913,6 +982,14 @@ class MultiStrategyComposer:
                     "base_quant_score": round(base_composite, 2),
                     "expected_return_pct": total_ev_pct,
                     "base_expected_return_pct": base_ev_pct,
+                    "suggested_buy_limit_price": buy_limit_px,
+                    "max_chase_pct": max_chase_pct,
+                    "live_gap_pct": round(live_gap_pct, 2),
+                    "gap_up_score_rule": gap_rule_txt,
+                    "risk_tier_code": risk_tier_code,
+                    "risk_tier_badge": risk_tier_badge,
+                    "dividend_tax_warning": (div_tax_info or {}).get("warning_badge") or "",
+                    "deletion_shield_warning": (del_shield_info or {}).get("summary") or "",
                     "realized_move_ev_delta_pct": move_ev_delta_pct,
                     "recent_10d_abs_pct": round(abs10_pct, 2),
                     "recent_10d_excess_pct": round(ex10_pct, 2),
@@ -1262,7 +1339,32 @@ class MultiStrategyComposer:
 
         if not force_refresh and enable_llm_semantic_top_n == 0:
             cached = self.hub.get_recommendation_cache(selection_mode, indices_key, enable_companion_strategies, top_k)
+            live_t_ctx = self.hub.resolve_action_trading_context(now_utc=now_utc)
             if cached and isinstance(cached.get("payload"), dict):
+                payload = dict(cached["payload"])
+                gen_iso = str(cached.get("generated_at", ""))
+                try:
+                    age_sec = max(0.0, (now_utc - datetime.fromisoformat(gen_iso)).total_seconds())
+                except Exception:
+                    age_sec = 99999.0
+                cached_td = str(((payload.get("trading_context") or {}).get("target_action_date")) or "")[:10]
+                cached_vid = str(cached.get("weights_version_id") or "")
+                # Also detect official announce list changes (#04)
+                try:
+                    cyc_c = self.rebalance_strat.registry.get_active_or_next_cycle(live_t_ctx["target_action_date"])
+                    cur_off_cnt = len(self.hub.get_official_rebalance_events(str(cyc_c.get("cycle_id") or "")))
+                except Exception:
+                    cur_off_cnt = -1
+                cached_off_cnt = int(payload.get("official_events_count", -1))
+                cache_stale = (
+                    age_sec > 14400.0
+                    or (cached_td and cached_td != str(live_t_ctx["target_action_date"])[:10])
+                    or (cur_vid and cached_vid and cached_vid != cur_vid)
+                    or (cur_off_cnt >= 0 and cached_off_cnt >= 0 and cur_off_cnt != cached_off_cnt)
+                )
+            else:
+                cache_stale = True
+            if not cache_stale and cached and isinstance(cached.get("payload"), dict):
                 payload = dict(cached["payload"])
                 all_cached_recs = list(payload.get("recommendations") or [])
                 held_active_codes = self._collect_active_held_codes()
@@ -1316,6 +1418,11 @@ class MultiStrategyComposer:
         comp_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         sess = get_shanghai_market_session(now_utc)
         res_vid = str((res.get("weights_info") or {}).get("version_id", cur_vid))
+        try:
+            cyc_s = self.rebalance_strat.registry.get_active_or_next_cycle(t_ctx_save := self.hub.resolve_action_trading_context(now_utc=now_utc)["target_action_date"])
+            res["official_events_count"] = len(self.hub.get_official_rebalance_events(str(cyc_s.get("cycle_id") or "")))
+        except Exception:
+            res["official_events_count"] = 0
 
         cache_preserved_last_good = False
         if enable_llm_semantic_top_n == 0:

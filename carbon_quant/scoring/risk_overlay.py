@@ -423,6 +423,42 @@ class EmpiricalRiskPenaltyEngine:
                 except Exception:
                     continue
 
+        # 8. Active Cross-Index Deletion Risk Shield (#33) & Short-Term Dividend Tax (#15)
+        try:
+            del_shield = self.hub.get_active_index_deletion_shield(cutoff)
+            for c6, d_info in del_shield.items():
+                if c6 in out:
+                    ev_pen = float(d_info.get("ev_penalty_pct") or 2.0)
+                    out[c6]["deletion_shield"] = d_info
+                    out[c6]["penalties"].append(
+                        {
+                            "rule": "INDEX_DELETION_PASSIVE_SELL",
+                            "deduct": round(ev_pen * 1.5, 2),
+                            "short": f"被动指数剔除({d_info.get('net_passive_flow_yi', 0):+.1f}亿)",
+                            "detail": f"{d_info.get('summary') or '被动指数调出期'}，调仓日面临刚性被动抛压",
+                        }
+                    )
+        except Exception:
+            pass
+
+        try:
+            from carbon_quant.scoring.dividend_tax import DividendTaxEvaluator
+
+            div_tax_map = DividendTaxEvaluator(self.hub).evaluate_batch(eq_codes, as_of_date=cutoff, hold_calendar_days=20)
+            for c6, dt_info in div_tax_map.items():
+                if c6 in out:
+                    out[c6]["dividend_tax"] = dt_info
+                    out[c6]["penalties"].append(
+                        {
+                            "rule": "SHORT_TERM_DIVIDEND_TAX_20PCT",
+                            "deduct": round(min(4.0, float(dt_info["tax_drag_pct"]) * 1.8), 2),
+                            "short": str(dt_info["warning_badge"]),
+                            "detail": str(dt_info["detail"]),
+                        }
+                    )
+        except Exception:
+            pass
+
         # Aggregate regime-capped total penalty per stock
         for c6, info in out.items():
             cap = self.MAX_EVENT_PENALTY if info["regime"] == "event_rebalance" else self.MAX_GENERAL_PENALTY

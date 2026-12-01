@@ -60,26 +60,30 @@ class DividendFCFQualityStrategy(BaseQuantStrategy):
             return []
         basic_map = self.hub.get_var_stock_basic().set_index("code6")["name"].to_dict()
 
-        # Load recent 6 quarterly lico files (strictly UPDATE_DATE <= cutoff)
+        # Load recent 6 quarterly lico files (strictly NOTICE_DATE / UPDATE_DATE <= cutoff for PIT TTM)
         lico_files = sorted(lico_dir.glob("*.parquet"))[-6:]
         l_frames = []
         for f in lico_files:
             try:
-                l_frames.append(
-                    pd.read_parquet(
-                        f,
-                        columns=["code", "UPDATE_DATE", "REPORTDATE", "WEIGHTAVG_ROE", "BASIC_EPS", "BPS", "MGJYXJJE"],
-                    )
-                )
+                raw_l = pd.read_parquet(f)
+                want = ["code", "NOTICE_DATE", "UPDATE_DATE", "REPORTDATE", "WEIGHTAVG_ROE", "BASIC_EPS", "BPS", "MGJYXJJE"]
+                l_frames.append(raw_l[[c for c in want if c in raw_l.columns]])
             except Exception:
                 continue
         if not l_frames:
             return []
         lico = pd.concat(l_frames, ignore_index=True)
         lico["code6"] = lico["code"].astype(str).str.slice(0, 6)
-        lico["nd"] = pd.to_datetime(lico["UPDATE_DATE"], errors="coerce").dt.strftime("%Y-%m-%d")
-        lico = lico[(lico["code6"].isin(uni_codes)) & (lico["nd"] <= cutoff)].sort_values(["code6", "nd"])
-        lico_last = lico.drop_duplicates(subset=["code6"], keep="last").set_index("code6")
+        nd_src = lico["NOTICE_DATE"].fillna(lico["UPDATE_DATE"]) if "NOTICE_DATE" in lico.columns else lico["UPDATE_DATE"]
+        lico["nd"] = pd.to_datetime(nd_src, errors="coerce").dt.strftime("%Y-%m-%d")
+        lico["rdate"] = pd.to_datetime(lico["REPORTDATE"], errors="coerce").dt.strftime("%Y-%m-%d")
+        lico = lico[(lico["code6"].isin(uni_codes)) & (lico["nd"] <= cutoff)].sort_values(["code6", "rdate", "nd"])
+        lico_dedup = lico.drop_duplicates(subset=["code6", "rdate"], keep="last")
+        lico_last = lico_dedup.drop_duplicates(subset=["code6"], keep="last").set_index("code6")
+        lico_by_code = {
+            str(c6): grp.set_index("rdate").to_dict("index")
+            for c6, grp in lico_dedup.groupby("code6")
+        }
 
         # Load trailing 380-day cash dividends strictly <= cutoff
         d_cut = date.fromisoformat(cutoff)
@@ -132,7 +136,7 @@ class DividendFCFQualityStrategy(BaseQuantStrategy):
             pr = float(pledge_map.get(c6, 0.0))
             if pr >= max_pledge_pct:
                 continue
-            mkt = "SH" if c6.startswith(("6", "5")) else "SZ"
+            mkt = "SH" if c6.startswith(("6", "5", "9")) else ("BJ" if c6.startswith(("4", "8", "92")) else "SZ")
             p = daily_dir / f"{c6}.{mkt}.parquet"
             if not p.exists():
                 continue
@@ -159,15 +163,38 @@ class DividendFCFQualityStrategy(BaseQuantStrategy):
                 continue
 
             lr = lico_last.loc[c6]
-            am = am_map.get(str(lr["REPORTDATE"])[5:7], 1.0)
+            rep_s = str(lr["REPORTDATE"])[:10]
+            am = am_map.get(rep_s[5:7], 1.0)
             eps = pd.to_numeric(lr["BASIC_EPS"], errors="coerce")
             ocf_ps = pd.to_numeric(lr["MGJYXJJE"], errors="coerce")
             roe = pd.to_numeric(lr["WEIGHTAVG_ROE"], errors="coerce")
-            if pd.isna(eps) or float(eps) <= 0:
+            # True TTM computation (latest + prev_FY_Q4 - prev_same_Q) whenever historical quarters exist
+            def _true_ttm(col_name: str, fallback_val: Any) -> float:
+                cur_v = pd.to_numeric(fallback_val, errors="coerce")
+                if pd.isna(cur_v):
+                    return float("nan")
+                if rep_s[5:10] == "12-31":
+                    return float(cur_v)
+                q_hist = lico_by_code.get(c6) or {}
+                try:
+                    yr_cur = int(rep_s[:4])
+                    prev_q4 = q_hist.get(f"{yr_cur - 1}-12-31", {}).get(col_name)
+                    prev_same = q_hist.get(f"{yr_cur - 1}-{rep_s[5:10]}", {}).get(col_name)
+                    if pd.notna(prev_q4) and pd.notna(prev_same):
+                        return float(cur_v) + float(prev_q4) - float(prev_same)
+                except Exception:
+                    pass
+                return float(cur_v) * am
+
+            eps_ttm = _true_ttm("BASIC_EPS", eps)
+            if pd.isna(eps_ttm) or float(eps_ttm) <= 0:
                 continue
-            ep = float(eps) * am / px
-            cfp = (float(ocf_ps) * am / px) if pd.notna(ocf_ps) else 0.0
-            roe_ann = (float(roe) * am) if pd.notna(roe) else 8.0
+            ocf_ttm = _true_ttm("MGJYXJJE", ocf_ps)
+            ep = float(eps_ttm) / px
+            cfp = (float(ocf_ttm) / px) if pd.notna(ocf_ttm) else 0.0
+            roe_ann = _true_ttm("WEIGHTAVG_ROE", roe)
+            if pd.isna(roe_ann):
+                roe_ann = 8.0
             dy = min(0.20, float(div_sum_map.get(c6, 0.0)) / 10.0 / px)
             if dy < min_dy:
                 continue

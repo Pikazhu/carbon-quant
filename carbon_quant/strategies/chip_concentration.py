@@ -103,6 +103,13 @@ class ChipConcentrationStrategy(BaseQuantStrategy):
         sub = sub[(sub["px"] > 0) & (~sub["live_name"].str.contains("ST|退", na=False)) & (sub["adv_yi"] >= 0.5)].copy()
         if sub.empty:
             return []
+        # Filter out stale shareholder drops that already surged > +22% after snapshot END_DATE
+        end_px = pd.to_numeric(sub["CLOSE_PRICE"], errors="coerce").fillna(0.0)
+        post_end_chg = np.where(end_px > 0, (sub["px"] / end_px - 1.0) * 100.0, 0.0)
+        sub["post_end_chg_pct"] = post_end_chg
+        sub = sub[sub["post_end_chg_pct"] <= 22.0].copy()
+        if sub.empty:
+            return []
 
         # Score: deeper shareholder drop (more negative ratio) + lower prior runup + healthier liquidity
         drop_score = CrossSectionalFactorProcessor.score_0_100(sub["HOLDER_NUM_RATIO"], higher_is_better=False)

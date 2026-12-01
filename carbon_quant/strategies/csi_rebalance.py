@@ -203,7 +203,7 @@ class CSIRebalanceStrategy(BaseQuantStrategy):
             if not p.exists() or sh_tup is None:
                 continue
             try:
-                df_s = pd.read_parquet(p, columns=["date", "close", "amount", "is_st", "tradestatus"])
+                df_s = pd.read_parquet(p, columns=["date", "close", "preclose", "amount", "is_st", "tradestatus"])
             except Exception:
                 df_s = pd.read_parquet(p, columns=["date", "close", "amount", "is_st"])
             if df_s.empty:
@@ -227,8 +227,17 @@ class CSIRebalanceStrategy(BaseQuantStrategy):
             st_recent_90d = int((df_s["is_st"].values[i_st90:i1] == 1).any()) if i1 > i_st90 else 0
 
             closes = df_s["close"].values.astype(float)
+            precloses = df_s["preclose"].values.astype(float) if "preclose" in df_s.columns else np.roll(closes, 1)
+            if "preclose" not in df_s.columns and len(precloses) > 0:
+                precloses[0] = closes[0]
             amts = df_s["amount"].values.astype(float)
             ts_vals = df_s["tradestatus"].values if "tradestatus" in df_s.columns else np.ones(len(df_s))
+
+            # Split/dividend-adjusted daily total return index via close / preclose chaining
+            with np.errstate(divide="ignore", invalid="ignore"):
+                dr_s = np.where((precloses > 0) & np.isfinite(closes), closes / precloses - 1.0, 0.0)
+                dr_s = np.where(np.isfinite(dr_s), np.clip(dr_s, -0.90, 3.0), 0.0)
+                tri_s = np.cumprod(1.0 + dr_s)
 
             susp_sub = (~np.isfinite(amts[i0:i1])) | (amts[i0:i1] <= 0) | (ts_vals[i0:i1] != 1)
             max_consec_susp = 0
@@ -270,7 +279,7 @@ class CSIRebalanceStrategy(BaseQuantStrategy):
             tiered_ff = FactorLibrary.csindex_free_float_ratio(raw_ff)
             ff_mcap_yi = (last_close * last_tot * tiered_ff) / 1e8
 
-            # Strictly PIT ADV20 & pre_runup_20d up to `sig_cut` (ignoring NaN/suspended bars)
+            # Strictly PIT ADV20 & pre_runup_20d up to `sig_cut` (split-adjusted via tri_s!)
             j1 = int(np.searchsorted(dstrs, sig_cut, side="right"))
             j1 = max(j1, i1)
             j20 = max(0, j1 - 20)
@@ -278,8 +287,12 @@ class CSIRebalanceStrategy(BaseQuantStrategy):
             amts_j_ok = amts_j[np.isfinite(amts_j) & (amts_j > 0)]
             adv20_yi = max(0.02, float(np.mean(amts_j_ok)) / 1e8) if len(amts_j_ok) > 0 else max(0.02, adt_yi)
             sig_px = float(closes[j1 - 1]) if j1 > 0 and np.isfinite(closes[j1 - 1]) else last_close
-            px_20 = float(closes[j20]) if j20 < j1 and np.isfinite(closes[j20]) else sig_px
-            raw_runup = (sig_px / px_20 - 1.0) if px_20 > 0 else 0.0
+            tri_sig = float(tri_s[j1 - 1]) if j1 > 0 and np.isfinite(tri_s[j1 - 1]) else 1.0
+            tri_20 = float(tri_s[j20]) if j20 < j1 and np.isfinite(tri_s[j20]) else tri_sig
+            raw_runup = (tri_sig / tri_20 - 1.0) if tri_20 > 0 else 0.0
+            rev_tri_end = float(tri_s[i0:i1][vm][-1])
+            rev_tri_start = float(tri_s[i0:i1][vm][0])
+            review_ret_adj = (rev_tri_end / rev_tri_start - 1.0) if rev_tri_start > 0 else 0.0
 
             rows.append(
                 {
@@ -301,7 +314,7 @@ class CSIRebalanceStrategy(BaseQuantStrategy):
                     "adt_yi": adt_yi,
                     "adv20_yi": adv20_yi,
                     "obs_count": int(vm.sum()),
-                    "review_ret": (last_close / first_close - 1.0) if first_close > 0 else 0.0,
+                    "review_ret": review_ret_adj,
                     "mcap_growth_half": (admc_yi / fh_mcap - 1.0) if fh_mcap > 0 else 0.0,
                     "raw_runup_20d": raw_runup,
                 }
@@ -581,6 +594,18 @@ class CSIRebalanceStrategy(BaseQuantStrategy):
         df["signal_price"] = df["code"].map(px_sig).fillna(df["close"])
         p20_series = df["code"].map(px_20).fillna(df["signal_price"])
         raw_runup = (df["signal_price"] / p20_series.replace(0, np.nan) - 1.0).fillna(0.0)
+        # Guard split/ex-dividend cliffs via QFQ kline when unadjusted ratio jumps abnormally
+        for idx_s in df.index[raw_runup.abs() > 0.42]:
+            c_jump = str(df.at[idx_s, "code"])
+            try:
+                kl_j = self.hub.get_kline(c_jump, d_20_ago, d_sig, adjust="qfq", verify_if_suspicious=False)
+                if kl_j is not None and len(kl_j) >= 2:
+                    q_c0 = float(pd.to_numeric(kl_j.iloc[0]["close"], errors="coerce") or 0.0)
+                    q_c1 = float(pd.to_numeric(kl_j.iloc[-1]["close"], errors="coerce") or 0.0)
+                    if q_c0 > 0 and q_c1 > 0:
+                        raw_runup.at[idx_s] = q_c1 / q_c0 - 1.0
+            except Exception:
+                pass
         # Market-excess 20d pre-runup
         df["pre_runup_20d"] = (raw_runup - float(raw_runup.median())).clip(-0.5, 1.5)
 
@@ -1010,22 +1035,31 @@ class CSIRebalanceStrategy(BaseQuantStrategy):
                 fp = var_daily / f"{code6}.{mkt}.parquet"
                 if fp.exists():
                     try:
-                        df = pd.read_parquet(fp, columns=["date", "close"])
+                        df = pd.read_parquet(fp, columns=["date", "close", "preclose"])
                         df["d"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
                         df = df[df["d"] <= cutoff_d].sort_values("d").drop_duplicates("d")
                         if not df.empty:
-                            return df[["d", "close"]]
+                            # Build split/dividend-adjusted total-return index anchored to latest close
+                            pc = pd.to_numeric(df["preclose"], errors="coerce").fillna(0.0).values
+                            cl = pd.to_numeric(df["close"], errors="coerce").fillna(0.0).values
+                            dr = np.where((pc > 0) & (cl > 0), cl / pc - 1.0, 0.0)
+                            dr = np.clip(dr, -0.90, 3.0)
+                            tri = np.cumprod(1.0 + dr)
+                            last_cl = float(cl[-1]) if cl[-1] > 0 else 1.0
+                            df["adj_close"] = tri * (last_cl / max(float(tri[-1]), 1e-9))
+                            return df[["d", "close", "adj_close"]]
                     except Exception:
                         pass
             start_iso = (date.fromisoformat(cutoff_d) - timedelta(days=35)).isoformat()
             try:
-                kl = self.hub.get_kline(code6, start_iso, cutoff_d, is_index=is_bm, verify_if_suspicious=False)
+                kl = self.hub.get_kline(code6, start_iso, cutoff_d, adjust="qfq", is_index=is_bm, verify_if_suspicious=False)
                 if kl is not None and not kl.empty:
                     df = kl.copy()
                     df["d"] = df["date"].astype(str).str[:10]
                     df = df[df["d"] <= cutoff_d].sort_values("d").drop_duplicates("d")
                     if not df.empty:
-                        return df[["d", "close"]]
+                        df["adj_close"] = pd.to_numeric(df["close"], errors="coerce")
+                        return df[["d", "close", "adj_close"]]
             except Exception:
                 pass
             return None
@@ -1039,26 +1073,36 @@ class CSIRebalanceStrategy(BaseQuantStrategy):
         idx_2 = max(0, len(bm_df) - (2 if has_live_new_bar else 3))
         d0_10 = str(bm_df.iloc[idx_10]["d"])
         d0_2 = str(bm_df.iloc[idx_2]["d"])
-        bm_p1 = bm_live_px if has_live_new_bar else (bm_live_px if bm_live_px > 0 else float(bm_df.iloc[-1]["close"]))
-        bm_p0_10 = float(bm_df.iloc[idx_10]["close"])
-        bm_p0_2 = float(bm_df.iloc[idx_2]["close"])
+        bm_p1 = bm_live_px if has_live_new_bar else (bm_live_px if bm_live_px > 0 else float(bm_df.iloc[-1]["adj_close"]))
+        bm_p0_10 = float(bm_df.iloc[idx_10]["adj_close"])
+        bm_p0_2 = float(bm_df.iloc[idx_2]["adj_close"])
         bm_10d_pct = ((bm_p1 / bm_p0_10 - 1.0) * 100.0) if (bm_p0_10 > 0 and bm_p1 > 0) else 0.0
         bm_2d_pct = ((bm_p1 / bm_p0_2 - 1.0) * 100.0) if (bm_p0_2 > 0 and bm_p1 > 0) else 0.0
 
         def _anchor_close(df_s: pd.DataFrame, anchor_d: str, fallback_back: int) -> float:
+            col = "adj_close" if "adj_close" in df_s.columns else "close"
             sub = df_s[df_s["d"] <= anchor_d]
             if not sub.empty:
-                return float(sub.iloc[-1]["close"])
+                return float(sub.iloc[-1][col])
             if len(df_s) > fallback_back:
-                return float(df_s.iloc[-1 - fallback_back]["close"])
-            return float(df_s.iloc[0]["close"])
+                return float(df_s.iloc[-1 - fallback_back][col])
+            return float(df_s.iloc[0][col])
 
         for c6 in clean_codes:
             df_s = _load_close_series(c6, is_bm=False)
             if df_s is None or len(df_s) < 2:
                 continue
-            live_px = float((live_quotes.get(c6) or {}).get("price") or 0.0)
-            p1 = live_px if live_px > 0 else float(df_s.iloc[-1]["close"])
+            q_rec = live_quotes.get(c6) or {}
+            live_px = float(q_rec.get("price") or 0.0)
+            live_prev = float(q_rec.get("last_close") or 0.0)
+            last_hist_c = float(df_s.iloc[-1]["close"])
+            # Guard ex-dividend/split on today's live bar: scale via live_px / live_prev relative to last_hist_c!
+            if live_px > 0 and live_prev > 0 and str(df_s.iloc[-1]["d"]) < cutoff_d:
+                p1 = float(df_s.iloc[-1]["adj_close"]) * (live_px / live_prev)
+            elif live_px > 0:
+                p1 = live_px
+            else:
+                p1 = float(df_s.iloc[-1]["adj_close"])
             p0_10 = _anchor_close(df_s, d0_10, 10)
             p0_2 = _anchor_close(df_s, d0_2, 2)
             if p0_10 > 0 and p0_2 > 0 and p1 > 0:
@@ -1105,6 +1149,7 @@ class CSIRebalanceStrategy(BaseQuantStrategy):
         off_300_add = {e["code"] for e in official_evs if e["index_code"] == "000300" and e["action"] == "add"}
         off_300_del = {e["code"] for e in official_evs if e["index_code"] == "000300" and e["action"] == "remove"}
         off_500_add = {e["code"] for e in official_evs if e["index_code"] == "000905" and e["action"] == "add"}
+        off_1000_del = {e["code"] for e in official_evs if e["index_code"] == "000852" and e["action"] == "remove"}
         use_official_confirmed = bool(off_300_add) and entry_mode != "pre_announce" and (
             entry_mode == "post_announce" or today_iso >= cycle.announce_date
         )
@@ -1195,19 +1240,21 @@ class CSIRebalanceStrategy(BaseQuantStrategy):
                     & (pred_df["prob_add_500"] >= min_inclusion_prob)
                 ].copy()
             for r in c500.to_dict("records"):
+                c500_code = str(r["code"])
                 w500 = min(10.0, float(r["free_float_mcap_yi"]) / tot_ff_500 * 100.0)
                 net_flow = (w500 / 100.0) * aum_500
-                cx = cross_by_code.get(str(r["code"]))
+                cx = cross_by_code.get(c500_code)
                 if cx:
                     net_flow = float(cx["net_passive_flow_yi"])
                     flow_days = float(cx["flow_impact_days"])
                 else:
                     flow_days = net_flow / max(float(r["adv20_yi"]), 0.05)
+                ev_t500 = "PROMOTION_1000_TO_500" if c500_code in off_1000_del else "CSI500_ADD"
                 candidate_rows.append(
                     {
                         **r,
                         "target_index": "000905",
-                        "event_type": "CSI500_ADD",
+                        "event_type": ev_t500,
                         "inclusion_prob": 1.0 if use_official_confirmed else float(r["prob_add_500"]),
                         "est_weight_pct": round(w500, 4),
                         "offset_weight_500_pct": 0.0,
@@ -1257,7 +1304,12 @@ class CSIRebalanceStrategy(BaseQuantStrategy):
             cand_df, selection_mode=selection_mode, custom_weights=custom_factor_weights
         )
         # Empirical 17-cycle index-edge calibration: CSI 300 fresh adds & promotions carry stronger passive ETF demand
-        ev_tilt = scored_df["event_type"].map({"FRESH_CSI300_ADD": 5.0, "PROMOTION_500_TO_300": 1.5, "CSI500_ADD": -2.0}).fillna(0.0)
+        ev_tilt = scored_df["event_type"].map({
+            "FRESH_CSI300_ADD": 5.0,
+            "PROMOTION_500_TO_300": 1.5,
+            "PROMOTION_1000_TO_500": -0.5,
+            "CSI500_ADD": -2.0,
+        }).fillna(0.0)
         # Empirical 17-cycle Flow-Impact Days calibration (N=316 CSI300 adds):
         #   - Low impact (<0.30d, giant ADV dilution): PRE +1.64% (med +0.45%, wr 50.7%) -> -3.5 pts
         #   - Sweet-spot impact (0.30~1.20d): PRE +3.93%~+5.82% (med +2.90%~+3.71%, wr 63%+) -> +2.0 pts
@@ -1310,11 +1362,19 @@ class CSIRebalanceStrategy(BaseQuantStrategy):
         recent_moves_map: Dict[str, Tuple[float, float, float, float]] = {}
         if use_official_confirmed and today_iso <= cycle.rebalance_close_date:
             try:
-                recent_moves_map = self._compute_recent_moves(
-                    scored_df["code"].tolist(),
-                    live_quotes=live_quotes,
-                    cutoff_iso=today_iso,
-                )
+                if getattr(self._compute_recent_10d_moves, "__func__", None) is not CSIRebalanceStrategy._compute_recent_10d_moves:
+                    legacy_m = self._compute_recent_10d_moves(
+                        scored_df["code"].tolist(),
+                        live_quotes=live_quotes,
+                        cutoff_iso=today_iso,
+                    )
+                    recent_moves_map = {k: (float(v[0]), float(v[1]), 0.0, 0.0) for k, v in (legacy_m or {}).items()}
+                else:
+                    recent_moves_map = self._compute_recent_moves(
+                        scored_df["code"].tolist(),
+                        live_quotes=live_quotes,
+                        cutoff_iso=today_iso,
+                    )
             except Exception:
                 recent_moves_map = {}
 
@@ -1470,40 +1530,60 @@ class CSIRebalanceStrategy(BaseQuantStrategy):
                 else:
                     sig_entry_win = entry_window_str
 
+                e_minus_1_date = win_tdays[max(0, reb_close_idx - 1)] if win_tdays else target_exit_date
+                # #39 Differentiated Harvest Timing:
+                #  - Vacuum / Front-run >6% / Low-impact (<0.80d): front-load profit-taking on E-2~E-1 before E-0 arbitrageurs dump
+                #  - Core CSI300 confirmed + high-impact (>=0.85d) + uncrowded (ex_10d <= 5.0%): hold to E-0 14:57 closing auction!
                 if is_vac:
-                    peak_win_str = f"{peak_start_date[5:]}~{cycle.rebalance_close_date[5:]} (⚠️240真空严禁拖过{cycle.rebalance_close_date[5:]}收盘)"
+                    harvest_mode = "E2_E1_FRONT_HARVEST"
+                    per_stock_exit_date = e_minus_1_date
+                    peak_win_str = f"{peak_start_date[5:]}~{e_minus_1_date[5:]} 提前逢高兑现 (⚠️240真空严禁拖过{cycle.rebalance_close_date[5:]}收盘)"
                     vac_exit_rule = (
                         (
                             f"已获官方名单100%确认纳入，不做价格止损；"
                             if use_official_confirmed
                             else f"不做价格止损，严格按事件节点退出：若{cycle.announce_date}未入选次日开盘卖；"
                         )
-                        + f"240真空股必须在 {cycle.rebalance_close_date}(E-0) 收盘前清完(17期实证E0→E+3暴跌-1.90%，为主力股4.6倍！)。"
+                        + f"240真空股建议 E-2~E-1 ({e_minus_1_date}) 逢高分批清仓，最迟不超过 {cycle.rebalance_close_date}(E-0) 收盘前清完(17期实证E0→E+3暴跌-1.90%，为主力股4.6倍！)。"
                     )
+                    harvest_crowd_rule = f"分批提前兑现(E-2~E-1)，避开 {cycle.rebalance_close_date}(E-0) 潜伏盘拥挤踩踏。"
+                elif use_official_confirmed and idx_code == "000300" and fid >= 0.85 and ex_10d <= 5.0:
+                    harvest_mode = "E0_CLOSING_AUCTION_SNIPE"
+                    per_stock_exit_date = cycle.rebalance_close_date
+                    peak_win_str = f"{cycle.rebalance_close_date[5:]} 尾盘14:57集合竞价卖出 (承接被动ETF刚性买盘)"
+                    vac_exit_rule = (
+                        "已获官方名单100%确认且冲击天数充足/涨幅温和，不做固定价格止损；"
+                        f"持有至 {cycle.rebalance_close_date}(E-0) 14:57-15:00 收盘集合竞价一次挂卖承接指数基金刚性被动尾盘买盘，严禁留过夜至次日(E+1)！"
+                    )
+                    harvest_crowd_rule = "主被动买盘将在 E-0 收盘最后3分钟集中刚性成交，此前 E-2~E-1 若无>8%暴冲可拿稳到 E-0 14:57 尾盘竞价出货。"
                 else:
-                    peak_win_str = f"{peak_start_date[5:]}~{cycle.rebalance_close_date[5:]} 逢高分批卖 (不做价格止损)"
+                    harvest_mode = "E2_E1_FRONT_HARVEST"
+                    per_stock_exit_date = e_minus_1_date if (ex_10d > 6.0 or fid < 0.80) else target_exit_date
+                    peak_win_str = f"{peak_start_date[5:]}~{per_stock_exit_date[5:]} E-2~E-1逢高分批卖 (不做价格止损)"
                     vac_exit_rule = (
                         (
                             "不做固定价格止损（17期实证-6.5%止损反而拉低单期收益-1.12%），已获官方名单100%确认纳入；"
                             if use_official_confirmed
                             else f"不做固定价格止损（17期实证-6.5%止损反而拉低单期收益-1.12%），严格按事件证伪离场：若 {cycle.announce_date} 正式公告未纳入则次日开盘无条件调出；"
                         )
-                        + f"最迟必须在 {cycle.rebalance_close_date} (E-0尾盘) 前了结，严禁持有进入生效后反转窗。"
+                        + f"因已累积部分涨幅或冲击适中，建议 E-2~E-1 ({per_stock_exit_date}) 分批先走，最迟 {cycle.rebalance_close_date} (E-0尾盘) 前清仓。"
                     )
+                    harvest_crowd_rule = "17期逐日实证显示提前涨幅较大或中等冲击标的在 E-2~E-1 兑现更优，若单日放量脉冲>3x可提前锁半仓。"
 
                 sell_plan = SellPlan(
                     expected_peak_window=peak_win_str,
-                    target_exit_date=target_exit_date,
+                    target_exit_date=per_stock_exit_date,
                     expected_holding_days=hold_days,
                     take_profit_pct=round(max(8.0, max(1.5, exp_ret_pct) * 3.0), 1),
                     stop_loss_pct=0.0,
                     time_stop_rule=vac_exit_rule,
-                    crowding_exit_rule="17期逐日实证显示 E-3~E-1 提前调仓资金拉升最猛，E-0当天反而平淡，可在 E-2~E-0 逢高分批兑现，若单日放量脉冲>3x可提前锁半仓。",
+                    crowding_exit_rule=harvest_crowd_rule,
                 )
 
                 rk_val = int(r["rank_300"] if idx_code == "000300" else r["rank_500"])
                 ev_cn = {
                     "PROMOTION_500_TO_300": "中证500上调沪深300(扣除500ETF卖盘后净流入)",
+                    "PROMOTION_1000_TO_500": "中证1000上调中证500(扣除1000ETF卖盘后净流入)",
                     "FRESH_CSI300_ADD": "场外直入沪深300(纯增量被动买盘)",
                     "CSI500_ADD": "新纳入中证500(纯增量被动买盘)",
                 }.get(ev_type, ev_type)
@@ -1558,6 +1638,7 @@ class CSIRebalanceStrategy(BaseQuantStrategy):
                             "effective_date": cycle.effective_date,
                             "is_official_announced": use_official_confirmed,
                             "official_confirmed_mode": use_official_confirmed,
+                            "harvest_mode": harvest_mode,
                             "prob_skipped_reason": "中证官方名单已100%确认，跳过概率预测" if use_official_confirmed else "",
                             "official_status": "CONFIRMED_ADD" if use_official_confirmed else "PRE_ANNOUNCE_PRED",
                             "recent_10d_abs_pct": round(float(abs_10d), 2),

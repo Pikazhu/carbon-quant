@@ -89,8 +89,27 @@ class CSI1000RebalanceFlowStrategy(BaseQuantStrategy):
             el = el[el["mcap_rank_all"] > 800].copy()
             if el.empty:
                 return pd.DataFrame()
+            # Official CSIndex listing age rule: ChiNext (300/301) >= 3 months (~92d), STAR (688/689) >= 6 months (~183d), Main >= 1 yr
+            try:
+                sb = self.hub.get_var_stock_basic()
+                ipo_map = sb.set_index("code6")["ipo_date"].astype(str).str.slice(0, 10).to_dict()
+                ref_d = date.fromisoformat(cutoff[:10])
+                def _elig_ipo(c6_str: str) -> bool:
+                    ipo_s = ipo_map.get(str(c6_str), "")
+                    if not ipo_s or len(ipo_s) < 10:
+                        return True
+                    try:
+                        age = (ref_d - date.fromisoformat(ipo_s)).days
+                    except Exception:
+                        return True
+                    req = 92 if str(c6_str).startswith(("300", "301")) else (183 if str(c6_str).startswith(("688", "689")) else 365)
+                    return age >= req
+                el = el[el["code"].astype(str).apply(_elig_ipo)].copy()
+            except Exception:
+                pass
             liq_cut = float(el["adt_yi"].quantile(0.20))
-            el = el[(el["adt_yi"] >= liq_cut) & (~el["code"].isin(m1000)) & (el["is_profitable_pit"] == 1)].copy()
+            is_star_or_prof = el["code"].astype(str).str.startswith(("688", "689")) | (el["is_profitable_pit"] == 1)
+            el = el[(el["adt_yi"] >= liq_cut) & (~el["code"].isin(m1000)) & is_star_or_prof].copy()
             el = el.sort_values("admc_yi", ascending=False).head(top_n * 2).copy()
             return el
         except Exception:
@@ -171,7 +190,7 @@ class CSI1000RebalanceFlowStrategy(BaseQuantStrategy):
                         "est_w": est_w,
                         "flow_yi": flow_yi,
                         "flow_days": flow_days,
-                        "pre_runup": float(q.get("pct_chg") or 0.0),
+                        "pre_runup": float(q.get("change_pct") or q.get("pct_chg") or 0.0),
                         "prob": 1.0,
                         "cross_index_events": list(cx.get("events") or []) if cx else [],
                         "cross_index_flow_summary": str(cx.get("flow_summary_text") or "") if cx else "",

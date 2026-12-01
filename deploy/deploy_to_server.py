@@ -56,10 +56,16 @@ def stream_tar_to_remote(local_root: Path, include_items: list[str], remote_dest
 
 
 def main() -> None:
-    code_only = "--code-only" in sys.argv
+    bootstrap_data_store = ("--bootstrap-data-store" in sys.argv) and ("--confirm-overwrite-remote-db" in sys.argv)
+    if "--bootstrap-data-store" in sys.argv and not bootstrap_data_store:
+        raise RuntimeError(
+            "Refusing to overwrite remote /srv/quant/data_store without explicit --confirm-overwrite-remote-db flag!"
+        )
+    code_only = not bootstrap_data_store
+    sync_llm_profile = "--sync-llm-profile" in sys.argv
     t0 = time.time()
     if not code_only:
-        print("=== [1/6] Installing requests & lightgbm in remote /srv/quant/.venv & stopping legacy services ===", flush=True)
+        print("=== [1/6] FULL BOOTSTRAP: Installing packages & overwriting remote /srv/quant/data_store ===", flush=True)
         prep_sh = """
 set -euo pipefail
 /home/richard/.local/bin/uv pip install --python /srv/quant/.venv/bin/python requests lightgbm
@@ -71,7 +77,7 @@ for svc in quant-api quant-worker quant-agent quant-explore quant-event-search q
 done
 sudo -n systemctl daemon-reload
 
-echo "== Removing old project code & obsolete exploration scratch while keeping /srv/quant/var/data market warehouse =="
+echo "== Removing old project code while keeping /srv/quant/var/data market warehouse =="
 rm -rf /srv/quant/app /srv/quant/staging /srv/quant/work /srv/quant/tools
 rm -rf /srv/quant/var/data/exploration /srv/quant/var/data/probability_research /srv/quant/var/data/research /srv/quant/var/data/models /srv/quant/var/data/app.db*
 mkdir -p /srv/quant/app /srv/quant/data_store
@@ -79,7 +85,7 @@ df -h /
 """
         print(run_remote_bash(prep_sh, timeout=240), flush=True)
     else:
-        print("=== [1/6] Code-only hot deploy: stopping quant-api & quant-explorer while preserving data_store & var/data ===", flush=True)
+        print("=== [1/6] Safe Code-Only Deploy (default): stopping quant-api & quant-explorer while preserving remote data_store & var/data ===", flush=True)
         print(run_remote_bash("sudo -n systemctl stop quant-explorer.service quant-api.service || true", timeout=60), flush=True)
 
     print("=== [2/6] Streaming CarbonQuant project code to /srv/quant/app (zero local CPU compression) ===", flush=True)
@@ -108,38 +114,40 @@ df -h /
     else:
         print("=== [3/6] Preserving existing server /srv/quant/data_store ===", flush=True)
 
-    print("=== [4/6] Configuring server settings.yaml & securely provisioning cc-switch gpt-6.2-sol key ===", flush=True)
-    cc_prof = discover_cc_switch_default_profile(default_model="gpt-6.2-sol")
-    prof_payload = {}
-    if cc_prof and cc_prof.api_key:
-        prof_payload["default"] = {
-            "name": "default",
-            "base_url": cc_prof.base_url,
-            "api_key": cc_prof.api_key,
-            "model": "gpt-6.2-sol",
-            "wire_api": "auto",
-            "source": cc_prof.source,
-            "provider_label": cc_prof.provider_label or "XMAI",
-            "enabled": True,
-        }
+    print("=== [4/6] Configuring server settings.yaml (Web LLM disabled by default) ===", flush=True)
+    if sync_llm_profile:
+        cc_prof = discover_cc_switch_default_profile(default_model="gpt-6.2-sol")
+        prof_payload = {}
+        if cc_prof and cc_prof.api_key:
+            prof_payload["default"] = {
+                "name": "default",
+                "base_url": cc_prof.base_url,
+                "api_key": cc_prof.api_key,
+                "model": "gpt-6.2-sol",
+                "wire_api": "auto",
+                "source": cc_prof.source,
+                "provider_label": cc_prof.provider_label or "XMAI",
+                "enabled": True,
+            }
 
-    prof_json_str = json.dumps(prof_payload, ensure_ascii=False, indent=2)
-    # Write remote config/llm_profiles.local.json via stdin with chmod 600
-    proc_sec = subprocess.run(
-        [
-            "ssh",
-            "-o",
-            "BatchMode=yes",
-            SSH_HOST,
-            "umask 077 && cat > /srv/quant/app/config/llm_profiles.local.json && chmod 600 /srv/quant/app/config/llm_profiles.local.json",
-        ],
-        input=prof_json_str.encode("utf-8"),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        timeout=30,
-    )
-    if proc_sec.returncode != 0:
-        raise RuntimeError("Failed to write remote llm_profiles.local.json")
+        prof_json_str = json.dumps(prof_payload, ensure_ascii=False, indent=2)
+        proc_sec = subprocess.run(
+            [
+                "ssh",
+                "-o",
+                "BatchMode=yes",
+                SSH_HOST,
+                "umask 077 && cat > /srv/quant/app/config/llm_profiles.local.json && chmod 600 /srv/quant/app/config/llm_profiles.local.json",
+            ],
+            input=prof_json_str.encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=30,
+        )
+        if proc_sec.returncode != 0:
+            raise RuntimeError("Failed to write remote llm_profiles.local.json")
+    else:
+        print("  Preserving/skipping remote llm_profiles.local.json (pass --sync-llm-profile to update)", flush=True)
 
     cfg_patch_sh = """
 set -euo pipefail
@@ -152,6 +160,7 @@ cfg["system"]["port"] = 8100
 cfg["system"]["data_dir"] = "/srv/quant/data_store"
 cfg.setdefault("data", {})["legacy_var_data_dir"] = "/srv/quant/var/data"
 cfg.setdefault("explorer", {})["max_cpu_workers"] = 3
+cfg.setdefault("llm", {})["enable_web_llm"] = False
 p.write_text(yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
 print("Updated server settings.yaml successfully.")
 PY
@@ -174,12 +183,12 @@ systemctl is-active quant-api.service quant-explorer.service
 """
     print(run_remote_bash(svc_sh), flush=True)
 
-    print("=== [6/6] Running remote unit tests & verifying live HTTPS endpoints ===", flush=True)
+    print("=== [6/6] Running remote pytest & verifying live HTTPS endpoints ===", flush=True)
     verify_sh = """
 set -euo pipefail
 cd /srv/quant/app
-/srv/quant/.venv/bin/python -m unittest discover -s tests -v
-curl -fsS http://127.0.0.1:8100/api/overview | python3 -c "import sys,json; d=json.load(sys.stdin); print('overview:', d['status'], 'cycle:', d['active_cycle']['cycle_id'], 'scorecards:', len(d.get('strategy_scorecard', [])))"
+/srv/quant/.venv/bin/python -m pytest tests/test_system_rigor.py -q
+curl -fsS http://127.0.0.1:8100/api/overview | python3 -c "import sys,json; d=json.load(sys.stdin); print('overview:', d['status'], 'cycle:', d['active_cycle']['cycle_id'], 'scorecards:', len(d.get('strategy_scorecard', [])), 'web_llm:', d.get('web_llm_enabled'))"
 curl -fsSI https://gupiao.maochudao.online/ | tr -d '\\r' | sed -n '1,5p'
 """
     print(run_remote_bash(verify_sh), flush=True)

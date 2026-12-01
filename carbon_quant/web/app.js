@@ -2459,15 +2459,20 @@ async function submitCustomExplorerTask() {
 
 // ── LLM Driver Studio ────────────────────────────────────────────────────────
 async function loadLlmProfiles() {
-  const profs = await apiJson('/api/llm/profiles');
-  document.getElementById('llmProfilesBox').innerHTML = profs.map(p =>
-    `<div class="gate-item" style="margin-bottom:6px;">
-      <span class="badge ok">${p.name}</span> 模型: <strong>${p.model}</strong> | 端点: <code>${p.base_url}</code> | Key: <code>${p.api_key_masked}</code> | 来源: ${p.source}
-    </div>`
-  ).join('');
-  if (profs[0]) {
-    document.getElementById('profUrl').value = profs[0].base_url;
-    document.getElementById('profModel').value = profs[0].model;
+  try {
+    const profs = await apiJson('/api/llm/profiles');
+    document.getElementById('llmProfilesBox').innerHTML = profs.map(p =>
+      `<div class="gate-item" style="margin-bottom:6px;">
+        <span class="badge ok">${p.name}</span> 模型: <strong>${p.model}</strong> | 端点: <code>${p.base_url}</code> | Key: <code>${p.api_key_masked}</code> | 来源: ${p.source}
+      </div>`
+    ).join('');
+    if (profs[0]) {
+      document.getElementById('profUrl').value = profs[0].base_url;
+      document.getElementById('profModel').value = profs[0].model;
+    }
+  } catch (_e) {
+    const box = document.getElementById('llmProfilesBox');
+    if (box) box.innerHTML = '<div class="kpi-sub">Web LLM 接口当前已关闭（仅保留内部 Python 调度）。</div>';
   }
 }
 
@@ -2803,7 +2808,7 @@ async function loadU3Dashboard(forceRefresh = false) {
         <td><strong style="font-size:15px;color:#38bdf8;">${Number(h.score_100 || 0).toFixed(1)}</strong> <span style="font-size:11px;color:#94a3b8;">/ 100</span></td>
         <td>¥${Number(h.close).toFixed(2)}<br/><span style="font-size:11px;color:#94a3b8;">20日 ${fmtSigned(h.ret_20d_pct)}</span></td>
         <td>${h.fcap_yi}亿 / ${h.adv20_yi}亿</td>
-        <td>超额 <strong>+${Number(h.expected_10d_excess_pct || 0.8).toFixed(2)}%</strong><br/><span style="font-size:11px;color:#94a3b8;">区间 ${h.expected_return_range_80 || '-7.0% ~ +9.5%'}</span></td>
+        <td>超额 <strong>+${Number(h.expected_10d_excess_pct ?? 0.8).toFixed(2)}%</strong><br/><span style="font-size:11px;color:#94a3b8;">区间 ${h.expected_return_range_80 || '-7.0% ~ +9.5%'}</span></td>
         <td style="font-size:12px;">${h.plain_reason || ''}<br/><span style="font-size:11px;color:#94a3b8;">${(h.risk_badges || []).join(' · ')}</span></td>
       </tr>`).join('') || '<tr><td colspan="7">暂无递补候选</td></tr>';
     }
@@ -2911,7 +2916,7 @@ function renderU3HoldingsTable() {
         <div style="font-size:11px;color:#94a3b8;">${h.early_rule_text || ''}</div>
       </td>
       <td style="font-size:12px;line-height:1.55;">
-        <div>10日预期收益：<strong class="pos-num">+${Number(h.expected_10d_abs_pct || 1.15).toFixed(2)}%</strong>（超基准 <strong>+${Number(h.expected_10d_excess_pct || 0.96).toFixed(2)}%</strong>）</div>
+        <div>10日预期收益：<strong class="pos-num">+${Number(h.expected_10d_abs_pct ?? 1.15).toFixed(2)}%</strong>（超基准 <strong>+${Number(h.expected_10d_excess_pct ?? 0.96).toFixed(2)}%</strong>）</div>
         <div>单股 80% 概率区间：<strong>${h.expected_return_range_80 || '-7.0% ~ +9.5%'}</strong></div>
         <div style="font-size:11px;color:#94a3b8;">历史单期跑赢胜率 ${h.empirical_win_rate_pct || 57.5}%</div>
       </td>

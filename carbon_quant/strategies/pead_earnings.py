@@ -89,6 +89,42 @@ class PEADEarningsDriftStrategy(BaseQuantStrategy):
         if sub.empty:
             return []
 
+        # PIT verification of local ADV20 >= 0.30亿 & T+1 opening gap filter (avoid locked limit-up / >9% gap-chase)
+        var_daily = self.hub.legacy_var_dir / "daily" if (self.hub.has_var_warehouse() and self.hub.legacy_var_dir) else None
+        if var_daily is not None:
+            keep_mask = []
+            for r in sub.to_dict("records"):
+                c6 = str(r["code6"])
+                mkt = "SH" if c6.startswith(("6", "5")) else ("BJ" if c6.startswith(("4", "8", "92")) else "SZ")
+                fp = var_daily / f"{c6}.{mkt}.parquet"
+                ok = True
+                if fp.exists():
+                    try:
+                        df_k = pd.read_parquet(fp, columns=["date", "open", "low", "high", "preclose", "amount"])
+                        df_k["d"] = pd.to_datetime(df_k["date"]).dt.strftime("%Y-%m-%d")
+                        df_k = df_k[df_k["d"] <= cutoff].sort_values("d")
+                        if not df_k.empty:
+                            adv20 = float(pd.to_numeric(df_k["amount"].tail(20), errors="coerce").mean() or 0.0) / 1e8
+                            if adv20 > 0:
+                                sub.loc[sub["code6"] == c6, "adv_yi"] = round(adv20, 2)
+                            if adv20 > 0 and adv20 < 0.30:
+                                ok = False
+                            post_n = df_k[df_k["d"] > str(r["not_str"])].head(1)
+                            if not post_n.empty:
+                                op_p = float(post_n["open"].iloc[0] or 0.0)
+                                pc_p = float(post_n["preclose"].iloc[0] or 0.0)
+                                lo_p = float(post_n["low"].iloc[0] or 0.0)
+                                hi_p = float(post_n["high"].iloc[0] or 0.0)
+                                gap_pct = (op_p / pc_p - 1.0) * 100.0 if (op_p > 0 and pc_p > 0) else 0.0
+                                if gap_pct > 9.0 or (abs(hi_p - lo_p) < 1e-4 and gap_pct > 8.5):
+                                    ok = False
+                    except Exception:
+                        pass
+                keep_mask.append(ok)
+            sub = sub[keep_mask].copy()
+            if sub.empty:
+                return []
+
         # Log-scaled surprise growth prevents flat ties at upper clip!
         sub["quant_score"] = (
             0.55 * CrossSectionalFactorProcessor.score_0_100(np.log1p(sub["np_yoy"].clip(lower=0.0)), True)

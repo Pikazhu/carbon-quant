@@ -99,15 +99,43 @@ class RealTimeExitAdvisor:
     def evaluate_all_positions(self, as_of_date: Optional[str] = None) -> Dict[str, Any]:
         conn = self.hub._connect()
         try:
-            rows = conn.execute("SELECT * FROM watchlist_positions WHERE status='ACTIVE' ORDER BY updated_at DESC").fetchall()
+            w_rows = conn.execute("SELECT * FROM watchlist_positions WHERE status='ACTIVE' ORDER BY updated_at DESC").fetchall()
+            p_rows = conn.execute("SELECT * FROM portfolio_positions WHERE weight_pct > 0.05").fetchall()
         finally:
             conn.close()
 
-        positions = [dict(r) for r in rows]
+        positions = [dict(r) for r in w_rows]
+        seen_codes = {str(p.get("code") or "")[:6].zfill(6) for p in positions}
+        for pr in p_rows:
+            pdict = dict(pr)
+            c6 = str(pdict.get("code") or "")[:6].zfill(6)
+            if c6 and c6 not in seen_codes:
+                seen_codes.add(c6)
+                positions.append(
+                    {
+                        "position_id": f"master_{c6}",
+                        "code": c6,
+                        "name": pdict.get("name") or c6,
+                        "strategy_id": pdict.get("strategy_id") or "csi_index_rebalance",
+                        "event_type": pdict.get("event_type") or "",
+                        "entry_date": pdict.get("entry_date"),
+                        "entry_price": float(pdict.get("entry_price") or 0.0),
+                        "target_exit_date": pdict.get("planned_exit_date") or pdict.get("target_exit_date"),
+                        "expected_peak_window": "",
+                        "stop_loss_pct": 0.0,
+                        "take_profit_pct": 20.0 if "u3" in str(pdict.get("strategy_id") or "") else 14.0,
+                    }
+                )
         t_ctx = self.hub.resolve_action_trading_context()
         today_str = (as_of_date or t_ctx["target_action_date"])[:10]
         today_d = date.fromisoformat(today_str)
         cyc = self.registry.get_active_or_next_cycle(today_str)
+        official_adds: set[str] = set()
+        try:
+            off_evs = self.hub.get_official_rebalance_events(str(cyc.get("cycle_id") or ""))
+            official_adds = {str(e["code"])[:6].zfill(6) for e in off_evs if e.get("action") == "add"}
+        except Exception:
+            official_adds = set()
 
         if not positions:
             return {
@@ -142,16 +170,23 @@ class RealTimeExitAdvisor:
             target_exit_str = str(p.get("target_exit_date") or cyc.get("rebalance_close_date") or today_str)[:10]
             target_d = date.fromisoformat(target_exit_str)
             days_to_exit = (target_d - today_d).days
-            held_days = max(1, (today_d - date.fromisoformat(str(p["entry_date"])[:10])).days)
+            entry_d_str = str(p.get("entry_date") or today_str)[:10]
+            held_days = max(1, (today_d - date.fromisoformat(entry_d_str)).days)
+            try:
+                held_tdays = max(1, self.hub.count_trading_days_between(entry_d_str, today_str))
+            except Exception:
+                held_tdays = held_days
             stop_pct = float(p.get("stop_loss_pct") or 0.0)
             tp_pct = float(p.get("take_profit_pct") or 14.0)
             is_event_inclusion = str(p.get("strategy_id") or "") in (
                 "csi_index_rebalance",
                 "index_weight_adjust",
                 "csi1000_rebalance_flow",
+                "star50_chinext_rebal",
                 "hstech_weight_cap",
             )
             ann_str = str(cyc.get("announce_date") or "")[:10]
+            c6_pos = str(c)[:6].zfill(6)
 
             # Evaluate Hierarchical Event-Thesis & Dynamic Exit Logic
             # NOTE: For index-inclusion event arbitrage, fixed price stop-loss is DISABLED by design
@@ -162,7 +197,7 @@ class RealTimeExitAdvisor:
             urgency = "LOW"
             badge = "持有待催化兑现"
             advice = (
-                f"当前距目标兑现日 ({target_exit_str}) 尚余 {days_to_exit} 日；"
+                f"已持有 {held_tdays} 交易日，距目标兑现日 ({target_exit_str}) 尚余 {days_to_exit} 日；"
                 f"事件策略不设固定价格止损，重点盯紧公告确认（{ann_str or '公告日'}若落选次日无条件调出）及 E-2~E-0 兑现窗。"
             )
 
@@ -171,6 +206,15 @@ class RealTimeExitAdvisor:
                 urgency = "CRITICAL"
                 badge = "触发止损·建议卖出"
                 advice = f"非事件趋势持仓累计浮亏 {pnl_pct:.2f}% 已触及自定义止损线 ({stop_pct:.1f}%)，建议离场控制回撤。"
+                alerts_cnt += 1
+            elif is_event_inclusion and ann_str and today_str >= ann_str and official_adds and (c6_pos not in official_adds) and ("300" in str(p.get("event_type") or "") or "500" in str(p.get("event_type") or "") or "ADD" in str(p.get("event_type") or "")):
+                action_code = "ANNOUNCEMENT_MISSED_EXIT"
+                urgency = "CRITICAL"
+                badge = "官方公告未入选·次日开盘止错"
+                advice = (
+                    f"中证官方正式调整名单 ({ann_str}) 已公布且本标的不在纳入名单内，"
+                    "事件催化证伪！请严格于下一个交易日开盘无条件卖出。"
+                )
                 alerts_cnt += 1
             elif days_to_exit < 0:
                 action_code = "NODE_EXPIRED_THESIS_FAILED"

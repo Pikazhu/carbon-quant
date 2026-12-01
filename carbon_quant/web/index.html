@@ -16,6 +16,7 @@
       </div>
     </div>
     <div class="status-pills">
+      <a href="/" class="pill" style="text-decoration:none;color:#38bdf8;border:1px solid #38bdf8;">✨ 返回新版工作台</a>
       <span class="pill accent" id="pillCycle">加载行情窗口...</span>
     </div>
   </header>
@@ -26,7 +27,7 @@
     <button class="tab-btn" data-tab="tab-u3-o6">🚀 全天候中小盘多因子 (O6)</button>
     <button class="tab-btn" data-tab="tab-monitor">🚨 实时持仓监控</button>
     <button class="tab-btn" data-tab="tab-explorer">🧠 算力探索引擎</button>
-    <button class="tab-btn" data-tab="tab-llm">🤖 LLM工作台</button>
+    <button class="tab-btn" data-tab="tab-llm" style="display:none;">🤖 LLM工作台</button>
     <button class="tab-btn" data-tab="tab-data">🗄️ 本地数据仓</button>
   </nav>
 
@@ -213,10 +214,8 @@
               <label style="font-size:12px;color:#94a3b8;">
                 <input type="checkbox" id="chkCompanion" checked /> 融合全策略评分池 (10大策略)
               </label>
-              <select id="selLlmOverlay">
-                <option value="0">LLM实时语义叠加: 按需点选</option>
-                <option value="3">Top 3 自动叠加LLM排雷</option>
-                <option value="5">Top 5 自动叠加LLM排雷</option>
+              <select id="selLlmOverlay" style="display:none;">
+                <option value="0">LLM实时语义叠加: 已关闭</option>
               </select>
               <button class="btn" onclick="loadRecommendations(false)">⚡ 读取缓存</button>
               <button class="btn secondary" onclick="loadRecommendations(true)">🔄 强制实时重算</button>
@@ -638,8 +637,8 @@
       </div>
     </section>
 
-    <!-- TAB 5: LLM DRIVER STUDIO -->
-    <section id="tab-llm" class="tab-pane">
+    <!-- TAB 5: LLM DRIVER STUDIO (DISABLED & HIDDEN BY DEFAULT) -->
+    <section id="tab-llm" class="tab-pane" style="display:none;">
       <div class="two-col">
         <div class="card">
           <div class="card-header">
@@ -822,7 +821,7 @@
       <div id="infoDrawerBody"></div>
       <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
         <span style="font-size:11.5px;color:#94a3b8;">系统连接状态：</span>
-        <span class="pill ok" id="pillLLM">LLM: 检测中...</span>
+        <span class="pill ok" id="pillLLM" style="display:none;">LLM: 已关闭</span>
         <span class="pill" id="pillExplorer">算力引擎: 待机</span>
       </div>
     </div>

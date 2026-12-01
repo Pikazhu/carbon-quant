@@ -171,8 +171,10 @@ class FuturesBasisCalendarStrategy(BaseQuantStrategy):
         target_prod = "IF" if dash["regime"] == "LARGE_DEFENSE_IF" else "IC"
         row = next((c for c in contracts if c["product"] == target_prod), contracts[0])
         ann_b = float(row.get("ann_basis_pct") or 0.0)
-        # Positive carry when futures trade at discount (`ann_basis_pct < 0`)
-        carry_bonus = max(0.0, min(15.0, -ann_b))
+        ref_d = date.fromisoformat(str(dash["action_date"])[:10])
+        # Positive carry when futures trade at discount (`ann_basis_pct < 0`), net of May-Jul seasonal index dividend drag
+        seasonal_div_drag = 2.1 if ref_d.month in (5, 6, 7) and target_prod in ("IF", "IH") else (1.0 if ref_d.month in (5, 6, 7) else 0.3)
+        carry_bonus = max(0.0, min(15.0, -ann_b - seasonal_div_drag))
         exp_monthly = round(min(2.8, max(0.6, (carry_bonus + 3.5) / 12.0)), 2)
         return [
             StrategySignal(

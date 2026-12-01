@@ -845,7 +845,10 @@ INDEX_TRACKING_ETFS: Dict[str, List[Tuple[str, str]]] = {
         ("512050", "华夏中证A500ETF"),
         ("563800", "广发中证A500ETF"),
         ("159353", "景顺长城中证A500ETF"),
-        ("512060", "嘉实中证A500ETF"),
+        ("159351", "嘉实中证A500ETF"),
+        ("560610", "招商中证A500ETF"),
+        ("159339", "银华中证A500ETF"),
+        ("560510", "泰康中证A500ETF"),
     ],
     "000905": [
         ("510500", "南方中证500ETF"),
@@ -906,7 +909,8 @@ INDEX_TRACKING_ETFS: Dict[str, List[Tuple[str, str]]] = {
     "000922": [
         ("515180", "易方达中证红利ETF"),
         ("515080", "招商中证红利ETF"),
-        ("515100", "景顺长城中证红利低波100ETF"),
+        ("159581", "万家中证红利ETF"),
+        ("561580", "华泰柏瑞中证红利ETF"),
     ],
     "HSTECH": [
         ("513180", "华夏恒生科技ETF"),
@@ -1114,12 +1118,18 @@ class SinaEastmoneyAdapter:
                 pages = int(res.get("pages") or 1)
                 for r in data:
                     if r.get("TOTAL_SHARES"):
+                        listed_a = float(r.get("LISTED_A_SHARES") or 0.0)
+                        unlim = float(r.get("UNLIMITED_SHARES") or 0.0)
+                        tot = float(r.get("TOTAL_SHARES") or 0.0)
+                        # Guard A+H dual-listed companies where TOTAL_SHARES / UNLIMITED_SHARES includes H-shares
+                        eff_tot = listed_a if (0.0 < listed_a < tot * 0.95) else tot
+                        eff_unlim = listed_a if (0.0 < listed_a < unlim * 0.98) else (unlim or listed_a or tot)
                         all_rows.append(
                             {
                                 "code": str(r["SECURITY_CODE"]).zfill(6),
                                 "end_date": str(r.get("END_DATE", ""))[:10],
-                                "total_shares": float(r["TOTAL_SHARES"]),
-                                "unlimited_shares": float(r.get("UNLIMITED_SHARES") or r.get("LISTED_A_SHARES") or r["TOTAL_SHARES"]),
+                                "total_shares": eff_tot,
+                                "unlimited_shares": eff_unlim,
                                 "change_reason": str(r.get("CHANGE_REASON") or ""),
                             }
                         )
@@ -1210,7 +1220,7 @@ class SinaEastmoneyAdapter:
             out = []
             for a in anns[:limit]:
                 ts = a.get("announcementTime")
-                dt_str = datetime.fromtimestamp(ts / 1000.0).strftime("%Y-%m-%d") if ts else ""
+                dt_str = datetime.fromtimestamp(ts / 1000.0, tz=SHANGHAI_TZ).strftime("%Y-%m-%d") if ts else ""
                 out.append(
                     {
                         "date": dt_str,
@@ -1298,12 +1308,14 @@ class SinaEastmoneyAdapter:
             return out
 
         batch_sz = 8
+        failed_codes: set[str] = set()
         for i in range(0, len(clean_codes), batch_sz):
             batch = clean_codes[i : i + batch_sz]
             in_clause = ",".join(f'"{c}"' for c in batch)
             rows_b: List[Dict[str, Any]] = []
             page = 1
-            while page <= 5:
+            batch_ok = True
+            while page <= 15:
                 params = {
                     "reportName": "RPT_MAINDATA_MAIN_POSITIONDETAILS",
                     "columns": "SECURITY_CODE,FREE_SHARES_RATIO,HOLDER_NAME,PARENT_ORG_NAME,NETASSET_RATIO",
@@ -1321,7 +1333,11 @@ class SinaEastmoneyAdapter:
                         break
                     page += 1
                 except Exception:
+                    batch_ok = False
                     break
+            if not batch_ok and not rows_b:
+                failed_codes.update(batch)
+                continue
             if rows_b:
                 dfb = pd.DataFrame(rows_b)
                 dfb["c6"] = dfb["SECURITY_CODE"].astype(str).str.zfill(6)
@@ -1367,6 +1383,8 @@ class SinaEastmoneyAdapter:
                         "heavy_fund_count": heavy_cnt,
                         "max_netasset_ratio": round(max_nar, 2),
                     }
+        for fc in failed_codes:
+            out.pop(fc, None)
         return out
 
 

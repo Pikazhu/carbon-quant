@@ -10,6 +10,7 @@ from .hstech_weight_cap import HSTECHWeightCapStrategy
 from .momentum import CrossSectionalMomentumStrategy
 from .pead_earnings import PEADEarningsDriftStrategy
 from .semantic_alpha import LLMSemanticCatalystStrategy
+from .star50_chinext_rebalance import STAR50ChiNextRebalanceStrategy
 from .u3_midsmall_multifactor import U3MidSmallMultiFactorStrategy, get_u3_midsmall_strategy
 from .weight_adjust import IndexWeightAdjustStrategy
 
@@ -30,6 +31,7 @@ __all__ = [
     "CrossSectionalMomentumStrategy",
     "ShareBuybackEventStrategy",
     "LLMSemanticCatalystStrategy",
+    "STAR50ChiNextRebalanceStrategy",
     "U3MidSmallMultiFactorStrategy",
     "get_u3_midsmall_strategy",
 ]

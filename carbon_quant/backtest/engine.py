@@ -102,18 +102,24 @@ class IndexRebalanceBacktestEngine:
         return res
 
     @staticmethod
-    def _is_limit_up(row: pd.Series) -> bool:
+    def _is_limit_up(row: pd.Series, bar_date: str = "") -> bool:
         code = str(row["code"])
         prev_c = float(row.get("prev_close") or 0.0)
         close = float(row.get("close") or 0.0)
         high = float(row.get("high") or 0.0)
         if prev_c <= 0 or close <= 0:
             return False
-        lim_pct = 0.196 if code.startswith(("300", "301", "688", "689")) else 0.0975
+        is_st = int(row.get("is_st") or 0) == 1
+        if is_st:
+            lim_pct = 0.0475
+        elif code.startswith(("688", "689")) or (code.startswith(("300", "301")) and (not bar_date or bar_date >= "2020-08-24")):
+            lim_pct = 0.196
+        else:
+            lim_pct = 0.0975
         return (close / prev_c - 1.0) >= lim_pct and abs(close - high) <= 0.01
 
     @staticmethod
-    def _is_limit_down_or_suspended(row: Optional[pd.Series]) -> bool:
+    def _is_limit_down_or_suspended(row: Optional[pd.Series], bar_date: str = "") -> bool:
         if row is None:
             return True
         vol = float(row.get("volume_shares") or 0.0)
@@ -125,7 +131,13 @@ class IndexRebalanceBacktestEngine:
         low = float(row.get("low") or 0.0)
         if prev_c <= 0:
             return False
-        lim_pct = -0.196 if code.startswith(("300", "301", "688", "689")) else -0.0975
+        is_st = int(row.get("is_st") or 0) == 1
+        if is_st:
+            lim_pct = -0.0475
+        elif code.startswith(("688", "689")) or (code.startswith(("300", "301")) and (not bar_date or bar_date >= "2020-08-24")):
+            lim_pct = -0.196
+        else:
+            lim_pct = -0.0975
         return (close / prev_c - 1.0) <= lim_pct and abs(close - low) <= 0.01
 
     def _roundtrip_cost_rate(self, exit_date: str, pos_size_yi: float, adv20_yi: float) -> float:
@@ -137,12 +149,15 @@ class IndexRebalanceBacktestEngine:
             if exit_date >= "2023-08-28"
             else float(costs.get("stamp_duty_sell_pre_20230828", 0.0010))
         )
+        # Enforce China broker 5 RMB minimum commission per leg
+        pos_rmb = max(10000.0, float(pos_size_yi) * 1e8)
+        eff_comm = max(comm, 5.0 / pos_rmb)
         base_slip = float(costs.get("base_slippage_bps", 4.0)) / 10000.0
         impact_k = float(costs.get("impact_coeff", 0.12))
         part_rate = max(0.0001, pos_size_yi / max(adv20_yi, 0.05))
         # Entry + Exit commissions, transfer fees, sell stamp duty, and bilateral market impact
         impact = 2.0 * (base_slip + 0.018 * impact_k * math.sqrt(part_rate))
-        return 2.0 * (comm + xfer) + stamp + impact
+        return 2.0 * (eff_comm + xfer) + stamp + impact
 
     def run_backtest(
         self,
@@ -156,7 +171,7 @@ class IndexRebalanceBacktestEngine:
         entry_offset_days: int = 8,     # Trading days before announce_date (for ambush / staged modes)
         early_exit_days: int = 2,       # Trading days before rebalance_close_date to exit
         stop_loss_pct: float = 0.0,
-        portfolio_capital_yi: float = 0.50,  # Default 5000万 RMB portfolio for realistic impact sizing
+        portfolio_capital_yi: float = 0.02,  # 200万 RMB realistic retail portfolio capital
         custom_factor_weights: Optional[Dict[str, float]] = None,
         cycles_subset: Optional[List[str]] = None,
         n_trials_context: int = 1,
@@ -292,7 +307,7 @@ class IndexRebalanceBacktestEngine:
                     row_k = _get_bar(code, mkt, tdays[k], by_day)
                     if row_k is None:
                         continue
-                    if row_k["volume_shares"] > 0 and not self._is_limit_up(row_k):
+                    if row_k["volume_shares"] > 0 and not self._is_limit_up(row_k, tdays[k]):
                         e_idx = k
                         break
                 if e_idx is None:
@@ -302,16 +317,15 @@ class IndexRebalanceBacktestEngine:
                 b_entry = _get_bench_bar(idx_c, tdays[e_idx], by_day)
                 if row_entry is None:
                     continue
-                # Realistic execution at VWAP proxy `(open + close) / 2`
-                entry_px = 0.5 * (row_entry["open"] + row_entry["close"])
+                # T+1 Opening Price Execution (#07) with fallback to close
+                entry_px = float(row_entry["open"] or row_entry["close"] or 0.0)
                 if entry_px <= 0:
                     continue
 
-                # CRITICAL FIX: Include exact entry-day intraday return (`close[e_idx] / entry_px - 1`)!
                 intra_s = (row_entry["close"] / entry_px - 1.0) if row_entry["close"] > 0 else 0.0
-                if b_entry and (b_entry["open"] + b_entry["close"]) > 0:
-                    b_vw = 0.5 * (b_entry["open"] + b_entry["close"])
-                    intra_b = (b_entry["close"] / b_vw - 1.0)
+                if b_entry and (b_entry["open"] or b_entry["close"]) > 0:
+                    b_op = float(b_entry["open"] or b_entry["close"])
+                    intra_b = (b_entry["close"] / b_op - 1.0)
                 else:
                     intra_b = 0.0
 
@@ -352,14 +366,14 @@ class IndexRebalanceBacktestEngine:
 
                     cum_ret_pct = (cur_px_track / entry_px - 1.0) * 100.0
                     if stop_loss_pct < 0 and not stopped and k < desired_x_idx and cum_ret_pct <= stop_loss_pct:
-                        if not self._is_limit_down_or_suspended(rk):
+                        if not self._is_limit_down_or_suspended(rk, tdays[k]):
                             actual_x_idx = k
                             exit_reason = "STOP_LOSS"
                             stopped = True
                             break
 
                     if k >= desired_x_idx:
-                        if not self._is_limit_down_or_suspended(rk):
+                        if not self._is_limit_down_or_suspended(rk, tdays[k]):
                             actual_x_idx = k
                             break
 

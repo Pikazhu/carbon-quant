@@ -209,7 +209,7 @@ class MultiStrategyBacktester:
             entry_offset_days=int(cfg.get("entry_offset_days", 6)),
             early_exit_days=int(cfg.get("early_exit_days", 0)),
             stop_loss_pct=float(cfg.get("stop_loss_pct", -7.5)),
-            portfolio_capital_yi=float(cfg.get("portfolio_capital_yi", 0.50)),
+            portfolio_capital_yi=float(cfg.get("portfolio_capital_yi", 0.02)),
             custom_factor_weights=cfg.get("custom_factor_weights"),
             n_trials_context=n_trials,
             persist=False,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from datetime import date
 from typing import Any, Dict, List
 
 import numpy as np
@@ -28,7 +29,7 @@ def compute_deflated_sharpe_ratio(
         euler_gamma = 0.5772156649
         z1 = norm.ppf(1.0 - 1.0 / n_t)
         z2 = norm.ppf(1.0 - 1.0 / (n_t * math.e))
-        sr_star = 0.65 * ((1.0 - euler_gamma) * z1 + euler_gamma * z2) / math.sqrt(max(T - 1, 1))
+        sr_star = (((1.0 - euler_gamma) * z1 + euler_gamma * z2)) / math.sqrt(max(T - 1, 1))
 
     g3 = float(skew(returns, bias=False)) if T >= 5 else 0.0
     g4 = float(kurtosis(returns, fisher=False, bias=False)) if T >= 5 else 3.0
@@ -95,9 +96,18 @@ def compute_backtest_metrics(
     else:
         cap_ann, ex_cap_ann = 0.0, 0.0
 
-    # Calendar CAGR across span of backtest
+    # True calendar CAGR across span of backtest dates (falling back to 252 trading-day count)
     total_days = max(len(strat_rets), 1)
-    cagr = (eq_strat[-1] ** (252.0 / total_days) - 1.0) if eq_strat[-1] > 0 else -1.0
+    cal_years = total_days / 252.0
+    try:
+        d0_str = str(daily_records[0].get("date") or "")[:10]
+        d1_str = str(daily_records[-1].get("date") or "")[:10]
+        if len(d0_str) == 10 and len(d1_str) == 10 and d1_str > d0_str:
+            cal_span = max(1, (date.fromisoformat(d1_str) - date.fromisoformat(d0_str)).days)
+            cal_years = cal_span / 365.25
+    except Exception:
+        pass
+    cagr = (eq_strat[-1] ** (1.0 / max(cal_years, 1e-4)) - 1.0) if eq_strat[-1] > 0 else -1.0
 
     std_s = float(np.std(act_rets, ddof=1)) if len(act_rets) > 2 else 0.0
     mean_s = float(np.mean(act_rets)) if len(act_rets) else 0.0
@@ -105,9 +115,9 @@ def compute_backtest_metrics(
     sr_non_ann_ex = (float(np.mean(act_ex_rets)) / float(np.std(act_ex_rets, ddof=1))) if len(act_ex_rets) > 2 and np.std(act_ex_rets, ddof=1) > 1e-8 else 0.0
     info_ratio = sr_non_ann_ex * math.sqrt(252.0)
 
-    downside = act_rets[act_rets < 0]
-    down_std = float(np.std(downside, ddof=1)) if len(downside) > 2 else (std_s or 1e-6)
-    sortino = (mean_s / down_std * math.sqrt(252.0)) if down_std > 1e-8 else 0.0
+    # Full-sample LPM2 downside semi-deviation around 0
+    lpm_down = float(np.sqrt(np.mean(np.minimum(0.0, act_rets) ** 2))) if len(act_rets) > 2 else (std_s or 1e-6)
+    sortino = (mean_s / lpm_down * math.sqrt(252.0)) if lpm_down > 1e-8 else 0.0
 
     dsr_prob = compute_deflated_sharpe_ratio(act_ex_rets, sr_non_ann_ex, n_trials=n_trials)
 

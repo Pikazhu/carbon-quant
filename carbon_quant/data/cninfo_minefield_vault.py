@@ -33,8 +33,9 @@ import pandas as pd
 
 from carbon_quant.config import get_settings
 
-CNINFO_QUERY_URL = "http://www.cninfo.com.cn/new/hisAnnouncement/query"
-CNINFO_ORGMAP_URL = "http://www.cninfo.com.cn/new/data/szse_stock.json"
+SHANGHAI_TZ = timezone(timedelta(hours=8))
+CNINFO_QUERY_URL = "https://www.cninfo.com.cn/new/hisAnnouncement/query"
+CNINFO_ORGMAP_URL = "https://www.cninfo.com.cn/new/data/szse_stock.json"
 
 BACKFILL_KEYWORDS: List[Tuple[str, str]] = [
     ("csrc_probe", "立案"),
@@ -212,43 +213,53 @@ class CninfoMinefieldVault:
         end_iso: str,
     ) -> Tuple[str, List[Dict[str, Any]], str]:
         """
-        Single polite HTTP call for one stock's recent announcements (up to 30 titles).
-        Returns (status: 'VERIFIED'|'RATE_LIMITED'|'ERROR', anns, err_msg).
+        Paginated polite HTTP scan for one stock's 180d announcements (pageSize=100, up to 4 pages).
+        Only returns 'VERIFIED' if all pages within the window are fetched without truncation!
         """
-        col = "sse" if c6.startswith("6") else "szse"
-        post_data = urllib.parse.urlencode({
-            "stock": f"{c6},{org_id}",
-            "tabName": "fulltext",
-            "pageSize": 30,
-            "pageNum": 1,
-            "column": col,
-            "seDate": f"{start_iso}~{end_iso}",
-            "isHLtitle": "false",
-        }).encode("utf-8")
-        req = urllib.request.Request(
-            CNINFO_QUERY_URL,
-            data=post_data,
-            headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/x-www-form-urlencoded"},
-        )
+        col = "sse" if c6.startswith("6") else ("bj" if c6.startswith(("4", "8", "92")) else "szse")
+        out: List[Dict[str, Any]] = []
+        max_pages = 4
         try:
-            with urllib.request.urlopen(req, timeout=12) as r:
-                d = json.loads(r.read().decode("utf-8"))
-            raw_anns = d.get("announcements") or []
-            out: List[Dict[str, Any]] = []
-            for a in raw_anns:
-                ts = a.get("announcementTime")
-                if not ts:
-                    continue
-                dt_str = datetime.fromtimestamp(float(ts) / 1000.0).strftime("%Y-%m-%d")
-                title = str(a.get("announcementTitle") or "").replace("<em>", "").replace("</em>", "").strip()
-                out.append({"date": dt_str, "title": title[:140]})
+            for page in range(1, max_pages + 1):
+                if page > 1:
+                    time.sleep(0.35)
+                post_data = urllib.parse.urlencode({
+                    "stock": f"{c6},{org_id}",
+                    "tabName": "fulltext",
+                    "pageSize": 100,
+                    "pageNum": page,
+                    "column": col,
+                    "seDate": f"{start_iso}~{end_iso}",
+                    "isHLtitle": "false",
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    CNINFO_QUERY_URL,
+                    data=post_data,
+                    headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/x-www-form-urlencoded"},
+                )
+                with urllib.request.urlopen(req, timeout=12) as r:
+                    d = json.loads(r.read().decode("utf-8"))
+                raw_anns = d.get("announcements") or []
+                for a in raw_anns:
+                    ts = a.get("announcementTime")
+                    if not ts:
+                        continue
+                    dt_str = datetime.fromtimestamp(float(ts) / 1000.0, tz=SHANGHAI_TZ).strftime("%Y-%m-%d")
+                    title = str(a.get("announcementTitle") or "").replace("<em>", "").replace("</em>", "").strip()
+                    out.append({"date": dt_str, "title": title[:140]})
+                tot = int(d.get("totalAnnouncement") or len(raw_anns))
+                has_more = bool(d.get("hasMore", False))
+                if not raw_anns or (not has_more and page * 100 >= tot):
+                    return "VERIFIED", out, ""
+                if page == max_pages:
+                    return "TRUNCATED", out, f"180日公告超过{max_pages * 100}条未拉全({tot}条)"
             return "VERIFIED", out, ""
         except urllib.error.HTTPError as he:
             if he.code in (403, 429):
-                return "RATE_LIMITED", [], f"HTTP {he.code} 频控限制"
-            return "ERROR", [], f"HTTP {he.code}"
+                return "RATE_LIMITED", out, f"HTTP {he.code} 频控限制"
+            return "ERROR", out, f"HTTP {he.code}"
         except Exception as e:
-            return "ERROR", [], str(e)[:80]
+            return "ERROR", out, str(e)[:80]
 
     def _summarize_announcements(
         self,
@@ -328,8 +339,8 @@ class CninfoMinefieldVault:
         for raw_c in codes_6:
             c6 = str(raw_c)[:6].zfill(6)
             rec = scans.get(c6)
-            # Reuse fresh verified scan (same day or within 1 day)
-            if rec and rec.get("status") == "VERIFIED" and str(rec.get("scanned_as_of") or "") >= (ref_d - timedelta(days=1)).isoformat():
+            # Reuse same-day verified scan ONLY (avoid missing overnight CSRC probes)
+            if rec and rec.get("status") == "VERIFIED" and str(rec.get("scanned_as_of") or "") >= ref_d.isoformat():
                 results[c6] = rec
                 continue
 
@@ -366,6 +377,15 @@ class CninfoMinefieldVault:
                         }
                         scans[c6] = fetched_rec
                         dirty_cache = True
+                    elif st_code == "TRUNCATED":
+                        summ_t = self._summarize_announcements(c6, anns, as_of_date[:10])
+                        fetched_rec = {
+                            "c6": c6,
+                            "status": "UNVERIFIED",
+                            "error": err_msg,
+                            "scanned_as_of": as_of_date[:10],
+                            **summ_t,
+                        }
                     elif st_code == "RATE_LIMITED":
                         consec_403 += 1
                         if consec_403 >= 2:
@@ -562,56 +582,59 @@ class CninfoMinefieldVault:
         hit_403 = False
 
         for cat, kw, s, e, key in pending[:max_slices]:
-            page = 1
             slice_ok = True
-            while page <= max_pages_per_slice:
-                if page > 1 or slices_done_now > 0:
-                    time.sleep(delay_sec)
-                post_data = urllib.parse.urlencode({
-                    "tabName": "fulltext",
-                    "pageSize": 30,
-                    "pageNum": page,
-                    "column": "szse",
-                    "seDate": f"{s}~{e}",
-                    "searchkey": kw,
-                    "isHLtitle": "false",
-                }).encode("utf-8")
-                req = urllib.request.Request(
-                    CNINFO_QUERY_URL,
-                    data=post_data,
-                    headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/x-www-form-urlencoded"},
-                )
-                try:
-                    with urllib.request.urlopen(req, timeout=15) as r:
-                        d = json.loads(r.read().decode("utf-8"))
-                except urllib.error.HTTPError as he:
-                    if he.code in (403, 429):
-                        self._set_cooldown(hours=6.0, reason=f"backfill HTTP {he.code}")
-                        hit_403 = True
-                    slice_ok = False
-                    break
-                except Exception:
-                    slice_ok = False
-                    break
+            for ex_col in ("szse", "sse"):
+                page = 1
+                while page <= max_pages_per_slice:
+                    if page > 1 or slices_done_now > 0 or ex_col == "sse":
+                        time.sleep(delay_sec)
+                    post_data = urllib.parse.urlencode({
+                        "tabName": "fulltext",
+                        "pageSize": 30,
+                        "pageNum": page,
+                        "column": ex_col,
+                        "seDate": f"{s}~{e}",
+                        "searchkey": kw,
+                        "isHLtitle": "false",
+                    }).encode("utf-8")
+                    req = urllib.request.Request(
+                        CNINFO_QUERY_URL,
+                        data=post_data,
+                        headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/x-www-form-urlencoded"},
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=15) as r:
+                            d = json.loads(r.read().decode("utf-8"))
+                    except urllib.error.HTTPError as he:
+                        if he.code in (403, 429):
+                            self._set_cooldown(hours=6.0, reason=f"backfill HTTP {he.code}")
+                            hit_403 = True
+                        slice_ok = False
+                        break
+                    except Exception:
+                        slice_ok = False
+                        break
 
-                anns = d.get("announcements") or []
-                if not anns:
-                    break
-                for a in anns:
-                    sc = str(a.get("secCode") or "").strip()
-                    ts = a.get("announcementTime")
-                    if len(sc) != 6 or not sc.isdigit() or not ts:
-                        continue
-                    title = str(a.get("announcementTitle") or "").replace("<em>", "").replace("</em>", "").strip()
-                    if kw not in title:
-                        continue
-                    dt_str = datetime.fromtimestamp(float(ts) / 1000.0).strftime("%Y-%m-%d")
-                    new_rows.append({"c6": sc, "ann_date": dt_str, "cat": cat, "title": title[:140]})
+                    anns = d.get("announcements") or []
+                    if not anns:
+                        break
+                    for a in anns:
+                        sc = str(a.get("secCode") or "").strip()
+                        ts = a.get("announcementTime")
+                        if len(sc) != 6 or not sc.isdigit() or not ts:
+                            continue
+                        title = str(a.get("announcementTitle") or "").replace("<em>", "").replace("</em>", "").strip()
+                        if kw not in title:
+                            continue
+                        dt_str = datetime.fromtimestamp(float(ts) / 1000.0, tz=SHANGHAI_TZ).strftime("%Y-%m-%d")
+                        new_rows.append({"c6": sc, "ann_date": dt_str, "cat": cat, "title": title[:140]})
 
-                tot = int(d.get("totalAnnouncement") or 0)
-                if page * 30 >= tot or not d.get("hasMore", False):
+                    tot = int(d.get("totalAnnouncement") or 0)
+                    if page * 30 >= tot or not d.get("hasMore", False):
+                        break
+                    page += 1
+                if hit_403 or not slice_ok:
                     break
-                page += 1
 
             if hit_403:
                 break

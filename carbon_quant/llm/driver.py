@@ -1,17 +1,68 @@
 from __future__ import annotations
 
+import ipaddress
 import json
+import os
 import re
+import socket
 import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 import httpx
 
 from carbon_quant.config import AppSettings, LLMProfile, get_settings
 from carbon_quant.data.hub import DataHub, get_data_hub
 from carbon_quant.llm.prompts import PromptTemplateRegistry
+
+
+def _validate_safe_llm_base_url(base_url: str) -> str:
+    """Validates LLM endpoint URL to prevent SSRF to internal/loopback/metadata hosts."""
+    raw = str(base_url or "").strip().rstrip("/")
+    parsed = urlparse(raw)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("LLM base_url 缺少有效主机名")
+
+    allow_local_http = os.environ.get("CARBON_ALLOW_LOCAL_LLM_HTTP", "").strip() == "1"
+    is_local_host = host in ("localhost", "127.0.0.1", "::1")
+    if scheme != "https" and not (scheme == "http" and is_local_host and allow_local_http):
+        raise ValueError("LLM base_url 仅允许使用 https:// 协议")
+
+    if is_local_host and not allow_local_http:
+        raise ValueError("禁止将 LLM base_url 指向本地回环地址")
+
+    def _check_ip(ip_str: str) -> None:
+        ip_obj = ipaddress.ip_address(ip_str)
+        if ip_obj.is_loopback and allow_local_http and is_local_host:
+            return
+        if (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            raise ValueError(f"禁止将 LLM base_url 指向内网或保留地址 ({ip_str})")
+
+    try:
+        _check_ip(host)
+    except ValueError as exc:
+        if "禁止将 LLM base_url" in str(exc):
+            raise
+        try:
+            infos = socket.getaddrinfo(host, None)
+            for info in infos:
+                addr = info[4][0]
+                if addr:
+                    _check_ip(addr.split("%")[0])
+        except socket.gaierror:
+            pass
+    return raw
 
 
 def _extract_json_object(raw_text: str) -> Dict[str, Any]:
@@ -66,8 +117,11 @@ class LLMDriver:
         provider_label: str = "",
     ) -> Dict[str, Any]:
         existing = self.settings.load_llm_profiles().get(name)
+        raw_url = base_url.strip().rstrip("/") or (existing.base_url.rstrip("/") if existing else "https://api.openai.com")
+        effective_url = _validate_safe_llm_base_url(raw_url)
+        if existing and effective_url != existing.base_url.rstrip("/") and not api_key.strip():
+            raise ValueError("Changing base_url requires providing a new explicit api_key")
         effective_key = api_key.strip() or (existing.api_key if existing else "")
-        effective_url = base_url.strip().rstrip("/") or (existing.base_url if existing else "https://api.openai.com")
         prof = LLMProfile(
             name=name.strip(),
             base_url=effective_url,

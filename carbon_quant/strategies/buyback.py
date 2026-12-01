@@ -89,14 +89,28 @@ class ShareBuybackEventStrategy(BaseQuantStrategy):
         if bb.empty:
             return []
 
-        is_cancel = bb["objective"].str.contains("注销|市值|减少注册资本", na=False).astype(float)
+        is_cancel = bb["objective"].str.contains("注销|减少注册资本", na=False).astype(float)
+        is_sfisf = bb["objective"].str.contains("再贷款|专项贷款|增持回购|市值管理", na=False).astype(float)
+        is_incentive_only = (~bb["objective"].str.contains("注销|减少注册资本|再贷款|专项贷款|市值管理", na=False)).astype(float)
         rem_amt_yi = np.maximum(0.0, (bb["amount_upper"] - bb["done_amount"]) / 1e8)
+        amt_low = (
+            pd.to_numeric(bb["amount_lower"], errors="coerce").fillna(0.0)
+            if "amount_lower" in bb.columns
+            else (bb["amount_upper"] * 0.5)
+        )
+        exec_ratio = np.where(amt_low > 0, (bb["done_amount"] / amt_low).clip(0.0, 1.5), 0.0)
+        bb["exec_ratio"] = exec_ratio
+        bb["is_cancel"] = is_cancel
+        bb["is_sfisf"] = is_sfisf
         bb["buyback_flow_days"] = rem_amt_yi / bb["adv_yi"]
 
+        # #38: Strongly reward cancellation + SFISF loan + >=30% real execution progress; discount pure ESOP/verbal pledges
+        progress_bonus = np.where(exec_ratio >= 0.30, 0.8 + 0.4 * exec_ratio, 0.0)
         raw_alpha = (
-            0.45 * CrossSectionalFactorProcessor.zscore(bb["pct_total_upper"].clip(upper=8.0), True)
-            + 0.35 * CrossSectionalFactorProcessor.zscore(bb["buyback_flow_days"], True)
-            + 0.20 * is_cancel * 1.5
+            0.35 * CrossSectionalFactorProcessor.zscore(bb["pct_total_upper"].clip(upper=8.0), True)
+            + 0.30 * CrossSectionalFactorProcessor.zscore(bb["buyback_flow_days"], True)
+            + 0.20 * (is_cancel * 1.8 + is_sfisf * 0.9 - is_incentive_only * 0.7)
+            + 0.15 * progress_bonus
         )
         bb["quant_score"] = CrossSectionalFactorProcessor.score_0_100(raw_alpha, True).round(2)
         bb = bb.sort_values("quant_score", ascending=False).drop_duplicates(subset=["code"]).head(top_n)

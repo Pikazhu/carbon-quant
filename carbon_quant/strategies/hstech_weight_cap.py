@@ -69,8 +69,28 @@ class HSTECHWeightCapStrategy(BaseQuantStrategy):
 
         out: List[StrategySignal] = []
         if not active.empty:
+            daily_dir = self.hub.legacy_var_dir / "daily"
+            hk_px_map: Dict[str, float] = {}
+            try:
+                hk_q = self.hub.get_live_quotes([f"{str(r['code'])[:5].zfill(5)}.HK" for r in active.to_dict("records")])
+                for k_q, v_q in hk_q.items():
+                    if float(v_q.get("price") or v_q.get("last_close") or 0.0) > 0:
+                        hk_px_map[k_q[:5]] = float(v_q.get("price") or v_q.get("last_close"))
+            except Exception:
+                pass
             for r in active.head(top_n).to_dict("records"):
                 code_hk = str(r["code"])
+                c5 = code_hk[:5].zfill(5)
+                cur_hk_px = hk_px_map.get(c5, 0.0)
+                if cur_hk_px <= 0 and (daily_dir / f"{code_hk}.parquet").exists():
+                    try:
+                        dhk = pd.read_parquet(daily_dir / f"{code_hk}.parquet", columns=["date", "close"])
+                        dhk["dstr"] = pd.to_datetime(dhk["date"]).dt.strftime("%Y-%m-%d")
+                        dhk = dhk[dhk["dstr"] <= cutoff]
+                        if not dhk.empty:
+                            cur_hk_px = float(dhk["close"].iloc[-1] or 0.0)
+                    except Exception:
+                        pass
                 dw_pct = float(r["delta_weight"]) * 100.0
                 # $37.1B USD ~ 2,680亿 RMB passive AUM tracking HSTECH
                 flow_yi = (dw_pct / 100.0) * 2680.0
@@ -92,7 +112,7 @@ class HSTECHWeightCapStrategy(BaseQuantStrategy):
                         quant_score=q_sc,
                         inclusion_prob=1.0,
                         confidence=0.80,
-                        current_price=0.0,
+                        current_price=round(cur_hk_px, 2),
                         admc_yi=0.0,
                         adv20_yi=0.0,
                         est_weight_delta_pct=round(dw_pct, 2),
@@ -142,7 +162,7 @@ class HSTECHWeightCapStrategy(BaseQuantStrategy):
         for r in last_w.to_dict("records"):
             c_hk = str(r["code"])
             w0 = float(r.get("new_weight") or 0.0)
-            if w0 < 0.045:  # Focus on top heavyweights near the 8% cap reset zone
+            if w0 <= 0:
                 continue
             fp = daily_dir / f"{c_hk}.parquet"
             if not fp.exists():
@@ -160,11 +180,11 @@ class HSTECHWeightCapStrategy(BaseQuantStrategy):
         if not drifts:
             return []
         ddf = pd.DataFrame(drifts)
-        # Re-normalize drifted weights to estimate who fell below 8% cap and will get reset UP back to 8%!
-        avg_mult = float((1.0 + ddf["ret_since"]).mean()) or 1.0
-        ddf["est_cur_w"] = ddf["w0"] * (1.0 + ddf["ret_since"]) / avg_mult
-        # Heavyweights originally at 8% cap whose drifted weight fell to 6.2%-7.5% are prime weight-UP reset candidates!
-        cands = ddf[(ddf["w0"] >= 0.075) & (ddf["est_cur_w"] <= 0.074)].copy()
+        # True cap-weighted index drift across ALL constituents
+        port_mult = float((ddf["w0"] * (1.0 + ddf["ret_since"])).sum() / max(float(ddf["w0"].sum()), 1e-6))
+        ddf["est_cur_w"] = ddf["w0"] * (1.0 + ddf["ret_since"]) / max(port_mult, 1e-6)
+        # Heavyweights originally near 8% cap whose drifted weight fell below 7.45% are prime weight-UP reset candidates!
+        cands = ddf[(ddf["w0"] >= 0.072) & (ddf["est_cur_w"] <= 0.0745)].copy()
         cands["est_dw_pct"] = (0.08 - cands["est_cur_w"]) * 100.0
         cands = cands.sort_values("est_dw_pct", ascending=False).head(3)
         for r in cands.to_dict("records"):

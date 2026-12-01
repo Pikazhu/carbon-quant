@@ -22,6 +22,7 @@ from carbon_quant.data.adapters import (
     SinaEastmoneyAdapter,
     TDXPackageAdapter,
     TencentAdapter,
+    em_get,
     get_market_prefix,
     norm_ticker,
 )
@@ -58,13 +59,17 @@ class DataHub:
         for d in (self.market_daily_dir, self.klines_dir, self.index_dir, self.etf_dir, self.equity_dir):
             d.mkdir(parents=True, exist_ok=True)
 
-        # Optional server-side pre-existing raw data warehouse (/srv/quant/var/data)
-        legacy_cfg = self.settings.raw.get("data", {}).get("legacy_var_data_dir", "/srv/quant/var/data")
-        self.legacy_var_dir = Path(legacy_cfg) if legacy_cfg else None
+        # Optional pre-existing raw data warehouse (/srv/quant/var/data or E:/quantroot/var/data)
+        legacy_cfg = self.settings.raw.get("data", {}).get("legacy_var_data_dir")
+        cand_dirs = [Path(legacy_cfg)] if legacy_cfg else []
+        cand_dirs.extend([Path("/srv/quant/var/data"), Path("E:/quantroot/var/data")])
+        self.legacy_var_dir = next((p for p in cand_dirs if p and p.exists()), Path(legacy_cfg) if legacy_cfg else None)
         self._legacy_shares_cache: Optional[pd.DataFrame] = None
         self._legacy_im_cache: Optional[pd.DataFrame] = None
+        self._legacy_im_mode: str = ""
         self._legacy_basic_cache: Optional[pd.DataFrame] = None
         self._legacy_profit_map: Optional[Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray]]] = None
+        self._em_top10_float_cache: Optional[pd.DataFrame] = None
         self._legacy_tcal_days: Optional[List[str]] = None
         self._legacy_tcal_all_dates: Optional[set[str]] = None
         self._local_tcal_cache: Optional[Tuple[float, set[str], set[str]]] = None
@@ -202,6 +207,28 @@ class DataHub:
                         response_json TEXT,
                         latency_ms REAL,
                         status TEXT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS autopilot_pending_orders (
+                        action_date TEXT NOT NULL,
+                        track_id TEXT NOT NULL DEFAULT 'master',
+                        sheet_json TEXT NOT NULL,
+                        frozen_at TEXT NOT NULL,
+                        PRIMARY KEY (action_date, track_id)
+                    );
+
+                    CREATE TABLE IF NOT EXISTS explorer_campaigns (
+                        campaign_id TEXT PRIMARY KEY,
+                        title TEXT NOT NULL,
+                        current_stage INTEGER NOT NULL,
+                        total_stages INTEGER NOT NULL,
+                        stage_label TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        total_tasks INTEGER NOT NULL,
+                        completed_tasks INTEGER NOT NULL,
+                        started_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        summary TEXT
                     );
 
                     CREATE TABLE IF NOT EXISTS strategy_scores (
@@ -486,22 +513,45 @@ class DataHub:
             self.legacy_var_dir
             and (self.legacy_var_dir / "daily").exists()
             and (self.legacy_var_dir / "shares.parquet").exists()
-            and (self.legacy_var_dir / "index_members.parquet").exists()
+            and (
+                (self.legacy_var_dir / "index_members.parquet").exists()
+                or (self.legacy_var_dir / "index_cons.parquet").exists()
+            )
         )
 
     def get_var_index_members_pit(self, index_code: str, query_date: str) -> set[str]:
-        """Exact point-in-time index members from `/srv/quant/var/data/index_members.parquet` (6-digit codes)."""
-        if not self.has_var_warehouse():
+        """Exact point-in-time index members from `index_members.parquet` or `index_cons.parquet` (6-digit codes)."""
+        if not self.has_var_warehouse() or self.legacy_var_dir is None:
             return set()
         if self._legacy_im_cache is None:
-            im = pd.read_parquet(self.legacy_var_dir / "index_members.parquet")
-            im["code6"] = im["code"].astype(str).str.slice(0, 6)
-            im["s_str"] = pd.to_datetime(im["start"], errors="coerce").dt.strftime("%Y-%m-%d")
-            im["e_str"] = pd.to_datetime(im["end"], errors="coerce").dt.strftime("%Y-%m-%d")
-            self._legacy_im_cache = im
+            im_p = self.legacy_var_dir / "index_members.parquet"
+            ic_p = self.legacy_var_dir / "index_cons.parquet"
+            if im_p.exists():
+                im = pd.read_parquet(im_p)
+                im["code6"] = im["code"].astype(str).str.slice(0, 6)
+                im["s_str"] = pd.to_datetime(im["start"], errors="coerce").dt.strftime("%Y-%m-%d")
+                im["e_str"] = pd.to_datetime(im["end"], errors="coerce").dt.strftime("%Y-%m-%d")
+                self._legacy_im_cache = im
+                self._legacy_im_mode = "intervals"
+            elif ic_p.exists():
+                ic = pd.read_parquet(ic_p)
+                ic["code6"] = ic["code"].astype(str).str.slice(0, 6)
+                ic["d_str"] = pd.to_datetime(ic["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+                self._legacy_im_cache = ic
+                self._legacy_im_mode = "snapshots"
+            else:
+                return set()
         im = self._legacy_im_cache
         dt = query_date[:10]
-        sub = im[(im["index"] == norm_ticker(index_code)) & (im["s_str"] <= dt) & (im["e_str"].isna() | (im["e_str"] > dt))]
+        idx_norm = norm_ticker(index_code)
+        if self._legacy_im_mode == "snapshots":
+            sub_idx = im[im["index"].astype(str) == idx_norm]
+            sub_d = sub_idx[sub_idx["d_str"] <= dt]
+            if sub_d.empty:
+                return set()
+            latest_snap_d = str(sub_d["d_str"].max())
+            return set(sub_d[sub_d["d_str"] == latest_snap_d]["code6"].tolist())
+        sub = im[(im["index"] == idx_norm) & (im["s_str"] <= dt) & (im["e_str"].isna() | (im["e_str"] > dt))]
         return set(sub["code6"].tolist())
 
     def get_var_stock_basic(self) -> pd.DataFrame:
@@ -523,8 +573,14 @@ class DataHub:
             return self._legacy_profit_map
         pr = pd.read_parquet(self.legacy_var_dir / "profit.parquet")
         pr["code6"] = pr["code"].astype(str).str.slice(0, 6)
-        pr["not_str"] = pd.to_datetime(pr["notice_date"].fillna(pr["update_date"]), errors="coerce").dt.strftime("%Y-%m-%d")
-        pr["rep_str"] = pd.to_datetime(pr["report_date"], errors="coerce").dt.strftime("%Y-%m-%d")
+        not_dt = pd.to_datetime(pr["notice_date"], errors="coerce")
+        rep_dt = pd.to_datetime(pr["report_date"], errors="coerce")
+        upd_dt = pd.to_datetime(pr["update_date"], errors="coerce") if "update_date" in pr.columns else pd.Series(pd.NaT, index=pr.index)
+        # Only use update_date fallback when within statutory reporting lag (<=140d), never year-later restatement!
+        safe_upd = upd_dt.where((upd_dt - rep_dt).dt.days <= 140)
+        eff_not = not_dt.fillna(safe_upd).fillna(rep_dt + pd.Timedelta(days=120))
+        pr["not_str"] = eff_not.dt.strftime("%Y-%m-%d")
+        pr["rep_str"] = rep_dt.dt.strftime("%Y-%m-%d")
         pr = pr.dropna(subset=["not_str", "rep_str"]).sort_values(["code6", "not_str", "rep_str"])
         self._legacy_profit_map = {
             str(c): (g["not_str"].values, g["rep_str"].values, g["net_profit"].values.astype(float))
@@ -533,21 +589,22 @@ class DataHub:
         return self._legacy_profit_map
 
     def is_profitable_pit(self, code6: str, cutoff_date: str, require_annual: bool = True) -> bool:
-        """Strictly point-in-time profitability check (`notice_date <= cutoff_date`)."""
+        """Strictly point-in-time profitability check (`notice_date < cutoff_date` so after-hours filings don't leak)."""
         pmap = self.get_var_profit_pit_map()
-        tup = pmap.get(norm_ticker(code6))
+        c6 = norm_ticker(code6)
+        tup = pmap.get(c6)
         if tup is None:
-            return True
+            return c6.startswith(("688", "689"))
         nots, reps, nps = tup
-        idx = int(np.searchsorted(nots, cutoff_date[:10], side="right"))
+        idx = int(np.searchsorted(nots, cutoff_date[:10], side="left"))
         if idx == 0:
-            return True
+            return c6.startswith(("688", "689"))
         sub_r, sub_np = reps[:idx], nps[:idx]
         lat_ok = bool(np.isfinite(sub_np[-1]) and sub_np[-1] > 0)
         if not require_annual:
             return lat_ok
         ann_mask = np.array([str(r).endswith("-12-31") for r in sub_r])
-        ann_ok = bool(np.isfinite(sub_np[ann_mask][-1]) and sub_np[ann_mask][-1] > 0) if ann_mask.any() else True
+        ann_ok = bool(np.isfinite(sub_np[ann_mask][-1]) and sub_np[ann_mask][-1] > 0) if ann_mask.any() else lat_ok
         return lat_ok and ann_ok
 
     def upsert_strategy_score(self, payload: Dict[str, Any]) -> None:
@@ -1041,24 +1098,32 @@ class DataHub:
         if not clean_dates:
             return {"status": "UP_TO_DATE", "dates_synced": [], "files_updated": 0}
 
-        # Load PIT float_a_shares lookup once for accurate turnover_pct
-        float_sh_map: Dict[str, float] = {}
+        # Load per-date PIT float_a_shares lookup for accurate turnover_pct across splits/unlocks
+        shares_hist_by_ts: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
         sh_fp = vdir / "shares.parquet"
         if sh_fp.exists():
             try:
                 sh_df = pd.read_parquet(sh_fp, columns=["code", "date", "float_a_shares", "total_a_shares"])
                 sh_df["dstr"] = pd.to_datetime(sh_df["date"], errors="coerce").dt.strftime("%Y-%m-%d")
                 sh_df = sh_df[sh_df["dstr"] <= clean_dates[-1]].sort_values(["code", "dstr"])
-                last_sh = sh_df.groupby("code", sort=False).last()
-                for c_key, row_s in last_sh.iterrows():
-                    flt = float(row_s.get("float_a_shares") or 0.0)
-                    tot = float(row_s.get("total_a_shares") or 0.0)
-                    if flt > 0:
-                        float_sh_map[str(c_key)] = flt
-                    elif tot > 0:
-                        float_sh_map[str(c_key)] = tot
+                for c_key, grp_s in sh_df.groupby("code", sort=False):
+                    flt_arr = pd.to_numeric(grp_s["float_a_shares"], errors="coerce").fillna(0.0).values
+                    tot_arr = pd.to_numeric(grp_s["total_a_shares"], errors="coerce").fillna(0.0).values
+                    eff_arr = np.where(flt_arr > 0, flt_arr, tot_arr)
+                    shares_hist_by_ts[str(c_key)] = (grp_s["dstr"].values, eff_arr)
             except Exception:
                 pass
+
+        def _lookup_float_shares(ts_code: str, d_iso: str) -> float:
+            tup_s = shares_hist_by_ts.get(ts_code)
+            if tup_s is None:
+                return 0.0
+            ds_arr, sh_arr = tup_s
+            pos = int(np.searchsorted(ds_arr, d_iso, side="right")) - 1
+            if pos >= 0:
+                val = float(sh_arr[pos])
+                return val if val > 0 else 0.0
+            return 0.0
 
         # Collect rows per target `{code}.{SH|SZ}` across all missing dates first -> single atomic write per stock!
         tracked_indices = {
@@ -1092,12 +1157,13 @@ class DataHub:
                     vol_sh = int(r.volume_shares)
                     amt_v = float(r.amount)
                     pct = ((c_val / p_close - 1.0) * 100.0) if p_close > 0 else 0.0
-                    flt = float_sh_map.get(ts_code, 0.0)
+                    flt = _lookup_float_shares(ts_code, d_iso)
                     turn = round((vol_sh / flt) * 100.0, 4) if (flt > 0 and vol_sh > 0) else float("nan")
                     rows_by_ts.setdefault(ts_code, []).append(
                         {
                             "date": pd.Timestamp(d_iso),
                             "code": ts_code,
+                            "name": str(getattr(r, "name", ts_code) or ts_code),
                             "open": float(r.open),
                             "high": float(r.high),
                             "low": float(r.low),
@@ -1145,20 +1211,40 @@ class DataHub:
                 dates_failed[d_iso] = str(exc)
 
         files_updated = 0
+        new_ipos_created: List[Tuple[str, str, str]] = []
+        daily_cols = ["date", "code", "open", "high", "low", "close", "preclose", "volume", "amount", "turnover_pct", "tradestatus", "pct_chg", "is_st", "source"]
         for ts_code, new_rows in rows_by_ts.items():
             fp = daily_dir / f"{ts_code}.parquet"
-            if not fp.exists():
-                continue
+            is_new_ipo = not fp.exists()
             try:
+                if is_new_ipo:
+                    c6 = ts_code[:6]
+                    if not (c6.startswith(("00", "30", "60", "68")) and len(c6) == 6):
+                        continue
+                    add_df = pd.DataFrame([{k: nr[k] for k in daily_cols} for nr in new_rows])
+                    add_df["date"] = pd.to_datetime(add_df["date"]).astype("datetime64[us]")
+                    add_df["volume"] = add_df["volume"].astype(np.int64)
+                    add_df["tradestatus"] = add_df["tradestatus"].astype(np.int64)
+                    add_df["is_st"] = add_df["is_st"].astype(np.int64)
+                    add_df = add_df.drop_duplicates(subset=["date"], keep="last").sort_values("date").reset_index(drop=True)
+                    tmp_fp = fp.with_suffix(".tmp.parquet")
+                    add_df[daily_cols].to_parquet(tmp_fp, index=False)
+                    tmp_fp.replace(fp)
+                    files_updated += 1
+                    first_d = str(add_df["date"].min())[:10]
+                    nm = str(new_rows[0].get("name") or ts_code)
+                    new_ipos_created.append((ts_code, nm, first_d))
+                    continue
+
                 old_df = pd.read_parquet(fp)
                 if old_df.empty:
                     continue
                 old_dates = set(pd.to_datetime(old_df["date"]).dt.strftime("%Y-%m-%d").tolist())
-                add_rows = [nr for nr in new_rows if nr["date"].strftime("%Y-%m-%d") not in old_dates]
+                add_rows = [{k: nr[k] for k in old_df.columns if k in nr} for nr in new_rows if nr["date"].strftime("%Y-%m-%d") not in old_dates]
                 if not add_rows:
                     continue
                 # Fallback implied float shares from last valid historical bar if shares.parquet lacked ticker
-                need_turn = any(not (isinstance(nr["turnover_pct"], (int, float)) and np.isfinite(nr["turnover_pct"])) for nr in add_rows)
+                need_turn = any(not (isinstance(nr.get("turnover_pct"), (int, float)) and np.isfinite(nr.get("turnover_pct"))) for nr in add_rows)
                 if need_turn:
                     valid_t = old_df[(pd.to_numeric(old_df["turnover_pct"], errors="coerce") > 0.001) & (pd.to_numeric(old_df["volume"], errors="coerce") > 0)]
                     if not valid_t.empty:
@@ -1166,7 +1252,7 @@ class DataHub:
                         imp_flt = float(last_v["volume"]) / (float(last_v["turnover_pct"]) / 100.0)
                         if imp_flt > 0:
                             for nr in add_rows:
-                                if not np.isfinite(nr["turnover_pct"]) and nr["volume"] > 0:
+                                if not np.isfinite(nr.get("turnover_pct", float("nan"))) and nr.get("volume", 0) > 0:
                                     nr["turnover_pct"] = round((float(nr["volume"]) / imp_flt) * 100.0, 4)
                 add_df = pd.DataFrame(add_rows)
                 # Preserve exact column order & date dtype of existing parquet
@@ -1182,11 +1268,311 @@ class DataHub:
             except Exception:
                 continue
 
+        # Register newly discovered IPOs in stock_basic.parquet so universes stay current
+        sb_fp = vdir / "stock_basic.parquet"
+        if new_ipos_created and sb_fp.exists():
+            try:
+                sb_df = pd.read_parquet(sb_fp)
+                existing_codes = set(sb_df["code"].astype(str).tolist())
+                add_sb = [
+                    {
+                        "code": tc,
+                        "name": nm,
+                        "ipo_date": pd.Timestamp(fd),
+                        "out_date": pd.NaT,
+                        "type": 1,
+                        "status": 1,
+                    }
+                    for tc, nm, fd in new_ipos_created
+                    if tc not in existing_codes
+                ]
+                if add_sb:
+                    add_sb_df = pd.DataFrame(add_sb)
+                    add_sb_df["ipo_date"] = pd.to_datetime(add_sb_df["ipo_date"]).astype(sb_df["ipo_date"].dtype)
+                    add_sb_df["out_date"] = pd.to_datetime(add_sb_df["out_date"]).astype(sb_df["out_date"].dtype)
+                    merged_sb = pd.concat([sb_df, add_sb_df[sb_df.columns]], ignore_index=True)
+                    tmp_sb = sb_fp.with_suffix(".tmp.parquet")
+                    merged_sb.to_parquet(tmp_sb, index=False)
+                    tmp_sb.replace(sb_fp)
+                    self._legacy_basic_cache = None
+            except Exception:
+                pass
+
         return {
             "status": "OK" if dates_ok else "NO_NEW_DATA",
             "dates_synced": dates_ok,
             "dates_failed": dates_failed,
             "files_updated": files_updated,
+            "new_ipos_added": len(new_ipos_created),
+        }
+
+    def sync_em_pit_tables(
+        self,
+        max_pages_per_table: int = 8,
+        tables: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Polite incremental sync for `var/data/em/*` PIT fundamental, minefield, pledge & margin tables
+        into `<legacy_var_dir>/em/<table>/2026-sync.parquet` using rate-limited `em_get`.
+        Never overwrites historical shards and never writes empty frames on upstream errors.
+        """
+        if not self.legacy_var_dir or not self.legacy_var_dir.exists():
+            return {"status": "NO_WAREHOUSE", "tables": {}}
+        vdir = self.legacy_var_dir
+        em_dir = vdir / "em"
+        em_dir.mkdir(parents=True, exist_ok=True)
+        url = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+
+        def _mk_code(r: Dict[str, Any]) -> str:
+            sc = str(r.get("SECUCODE") or "").strip().upper()
+            if "." in sc and len(sc.split(".")[0]) == 6:
+                return sc
+            raw = str(r.get("SECURITY_CODE") or r.get("SCODE") or "").strip()
+            c6 = "".join(ch for ch in raw if ch.isdigit()).zfill(6)[:6]
+            if len(c6) != 6:
+                return ""
+            if c6.startswith(("6", "5", "9")):
+                return f"{c6}.SH"
+            if c6.startswith(("4", "8", "92")):
+                return f"{c6}.BJ"
+            return f"{c6}.SZ"
+
+        specs: Dict[str, Dict[str, Any]] = {
+            "holder_chg": {
+                "report": "RPT_SHARE_HOLDER_INCREASE",
+                "sort": "NOTICE_DATE,SECURITY_CODE",
+                "types": "-1,1",
+                "date_cols": ["NOTICE_DATE", "END_DATE", "START_DATE", "TRADE_DATE"],
+                "dedup": ["code", "NOTICE_DATE", "HOLDER_NAME", "START_DATE", "END_DATE"],
+            },
+            "exec_hold": {
+                "report": "RPT_EXECUTIVE_HOLD_DETAILS",
+                "sort": "CHANGE_DATE,SECURITY_CODE",
+                "types": "-1,1",
+                "date_cols": ["CHANGE_DATE"],
+                "dedup": ["code", "CHANGE_DATE", "PERSON_NAME", "CHANGE_SHARES"],
+            },
+            "lockup": {
+                "report": "RPT_LIFT_STAGE",
+                "sort": "FREE_DATE,SECURITY_CODE",
+                "types": "1,1",
+                "filter_fn": lambda: f"(FREE_DATE>='{(date.today() - timedelta(days=20)).isoformat()}')(FREE_DATE<='{(date.today() + timedelta(days=95)).isoformat()}')",
+                "date_cols": ["FREE_DATE"],
+                "dedup": ["code", "FREE_DATE", "FREE_SHARES_TYPE"],
+            },
+            "lhb_org": {
+                "report": "RPT_ORGANIZATION_TRADE_DETAILS",
+                "sort": "TRADE_DATE,SECURITY_CODE",
+                "types": "-1,1",
+                "date_cols": ["TRADE_DATE"],
+                "alias": {"NET": "NET_BUY_AMT", "BUY": "BUY_AMT", "SELL": "SELL_AMT"},
+                "dedup": ["code", "TRADE_DATE", "EXPLANATION"],
+            },
+            "pledge": {
+                "report": "RPT_CSDC_LIST",
+                "sort": "TRADE_DATE,SECURITY_CODE",
+                "types": "-1,1",
+                "filter_fn": lambda: f"(TRADE_DATE>='{(date.today() - timedelta(days=30)).isoformat()}')",
+                "date_cols": ["TRADE_DATE"],
+                "dedup": ["code", "TRADE_DATE"],
+            },
+            "margin": {
+                "report": "RPTA_WEB_RZRQ_GGMX",
+                "sort": "DATE,SCODE",
+                "types": "-1,1",
+                "filter_fn": lambda: f"(DATE>='{(date.today() - timedelta(days=14)).isoformat()}')",
+                "date_cols": ["DATE"],
+                "alias": {"SECURITY_CODE": "SCODE", "SECURITY_NAME_ABBR": "SECNAME"},
+                "dedup": ["code", "DATE"],
+            },
+            "forecast": {
+                "report": "RPT_PUBLIC_OP_NEWPREDICT",
+                "sort": "NOTICE_DATE,SECURITY_CODE",
+                "types": "-1,1",
+                "date_cols": ["NOTICE_DATE", "REPORT_DATE"],
+                "dedup": ["code", "NOTICE_DATE", "REPORT_DATE"],
+            },
+            "goodwill": {
+                "report": "RPT_GOODWILL_STOCKDETAILS",
+                "sort": "NOTICE_DATE,SECURITY_CODE",
+                "types": "-1,1",
+                "date_cols": ["NOTICE_DATE", "REPORT_DATE"],
+                "dedup": ["code", "NOTICE_DATE", "REPORT_DATE"],
+            },
+            "dividend": {
+                "report": "RPT_SHAREBONUS_DET",
+                "sort": "PLAN_NOTICE_DATE,SECURITY_CODE",
+                "types": "-1,1",
+                "date_cols": ["PLAN_NOTICE_DATE", "EQUITY_RECORD_DATE", "EX_DIVIDEND_DATE", "REPORT_DATE", "NOTICE_DATE"],
+                "dedup": ["code", "REPORT_DATE", "PLAN_NOTICE_DATE"],
+            },
+            "holder_num": {
+                "report": "RPT_HOLDERNUMLATEST",
+                "sort": "HOLD_NOTICE_DATE,SECURITY_CODE",
+                "types": "-1,1",
+                "date_cols": ["HOLD_NOTICE_DATE", "END_DATE", "PRE_END_DATE"],
+                "dedup": ["code", "HOLD_NOTICE_DATE", "END_DATE"],
+            },
+            "lico": {
+                "report": "RPT_LICO_FN_CPD",
+                "sort": "NOTICE_DATE,SECURITY_CODE",
+                "types": "-1,1",
+                "date_cols": ["NOTICE_DATE", "UPDATE_DATE", "REPORTDATE"],
+                "dedup": ["code", "NOTICE_DATE", "REPORTDATE"],
+            },
+            "block": {
+                "report": "RPT_DATA_BLOCKTRADE",
+                "sort": "TRADE_DATE,SECURITY_CODE",
+                "types": "-1,1",
+                "date_cols": ["TRADE_DATE"],
+                "alias": {"DEAL_AMT": "DEAL_AMT"},
+                "dedup": ["code", "TRADE_DATE", "DEAL_PRICE", "DEAL_VOLUME", "BUYER_NAME"],
+            },
+        }
+        target_tables = tables or list(specs.keys())
+        summary: Dict[str, Any] = {}
+        for tbl in target_tables:
+            spec = specs.get(tbl)
+            if not spec:
+                continue
+            rows_all: List[Dict[str, Any]] = []
+            err_msg = ""
+            # Margin & pledge have thousands of rows per day -> allow extra pages on initial populate
+            t_dir = em_dir / tbl
+            t_dir.mkdir(parents=True, exist_ok=True)
+            sync_fp = t_dir / "2026-sync.parquet"
+            n_pages = max_pages_per_table if tbl not in ("margin", "pledge") else max(max_pages_per_table, 12)
+            for page in range(1, n_pages + 1):
+                params: Dict[str, Any] = {
+                    "reportName": spec["report"],
+                    "columns": "ALL",
+                    "pageSize": 500,
+                    "pageNumber": page,
+                    "sortColumns": spec["sort"],
+                    "sortTypes": spec["types"],
+                }
+                if "filter_fn" in spec:
+                    params["filter"] = spec["filter_fn"]()
+                try:
+                    resp = em_get(url, params=params, headers={"Referer": "https://data.eastmoney.com/"}, timeout=15)
+                    j = resp.json() or {}
+                    if j.get("code") not in (0, 9201, None):
+                        err_msg = f"code={j.get('code')} {j.get('message', '')}"
+                        break
+                    res = j.get("result") or {}
+                    data = res.get("data") or []
+                    if not data:
+                        break
+                    for raw_r in data:
+                        c_full = _mk_code(raw_r)
+                        if not c_full:
+                            continue
+                        rec = dict(raw_r)
+                        rec["code"] = c_full
+                        for dst_k, src_k in (spec.get("alias") or {}).items():
+                            if dst_k not in rec or rec[dst_k] is None:
+                                rec[dst_k] = rec.get(src_k)
+                        rows_all.append(rec)
+                    if page >= int(res.get("pages") or 1):
+                        break
+                except Exception as exc:
+                    err_msg = str(exc)[:100]
+                    break
+            if not rows_all:
+                summary[tbl] = {"status": "ERROR" if err_msg else "EMPTY", "rows": 0, "error": err_msg}
+                continue
+            df_new = pd.DataFrame(rows_all)
+            for dc in spec.get("date_cols") or []:
+                if dc in df_new.columns:
+                    df_new[dc] = pd.to_datetime(df_new[dc], errors="coerce")
+            if sync_fp.exists():
+                try:
+                    df_old = pd.read_parquet(sync_fp)
+                    df_merged = pd.concat([df_old, df_new], ignore_index=True)
+                except Exception:
+                    df_merged = df_new
+            else:
+                df_merged = df_new
+            dedup_cols = [c for c in (spec.get("dedup") or ["code"]) if c in df_merged.columns]
+            if dedup_cols:
+                df_merged = df_merged.drop_duplicates(subset=dedup_cols, keep="last").reset_index(drop=True)
+            tmp_p = sync_fp.with_suffix(".tmp.parquet")
+            df_merged.to_parquet(tmp_p, index=False)
+            tmp_p.replace(sync_fp)
+            max_d = ""
+            for dc in spec.get("date_cols") or []:
+                if dc in df_merged.columns:
+                    s_d = pd.to_datetime(df_merged[dc], errors="coerce").dropna()
+                    if not s_d.empty:
+                        max_d = str(s_d.max())[:10]
+                        break
+            summary[tbl] = {"status": "OK", "rows_added": len(df_new), "rows_total": len(df_merged), "max_date": max_d}
+        return {"status": "OK", "tables": summary}
+
+    def get_warehouse_freshness_report(self, as_of_date: Optional[str] = None) -> Dict[str, Any]:
+        """Audits freshness and completeness of local OHLCV + `em/*` PIT fundamental & minefield tables."""
+        ref_iso = (as_of_date or self.resolve_action_trading_context()["last_completed_trading_day"])[:10]
+        ref_d = date.fromisoformat(ref_iso)
+        if not self.legacy_var_dir or not self.legacy_var_dir.exists():
+            return {"status": "NO_WAREHOUSE", "ref_date": ref_iso, "tables": {}, "stale_tables": [], "empty_tables": []}
+
+        vdir = self.legacy_var_dir
+        checks = {
+            "holder_chg": ("NOTICE_DATE", 14, "大股东增减持"),
+            "exec_hold": ("CHANGE_DATE", 14, "董监高增减持"),
+            "lockup": ("FREE_DATE", 0, "限售解禁日历"),
+            "lhb_org": ("TRADE_DATE", 14, "机构龙虎榜"),
+            "pledge": ("TRADE_DATE", 18, "中国结算股权质押"),
+            "margin": ("DATE", 10, "个股融资融券"),
+            "forecast": ("NOTICE_DATE", 35, "业绩预告"),
+            "goodwill": ("NOTICE_DATE", 120, "商誉净资产比"),
+            "dividend": ("PLAN_NOTICE_DATE", 35, "分红送转"),
+            "holder_num": ("HOLD_NOTICE_DATE", 21, "股东户数"),
+            "lico": ("NOTICE_DATE", 120, "财报核心指标"),
+            "block": ("TRADE_DATE", 14, "大宗交易"),
+        }
+        tables_out: Dict[str, Any] = {}
+        stale_tables: List[str] = []
+        empty_tables: List[str] = []
+        for tbl, (dcol, max_age_d, label) in checks.items():
+            tdir = vdir / "em" / tbl
+            files = sorted(tdir.glob("*.parquet")) if tdir.exists() else []
+            if not files:
+                empty_tables.append(f"{tbl}({label})")
+                tables_out[tbl] = {"label": label, "files": 0, "max_date": "", "age_days": None, "status": "EMPTY"}
+                continue
+            max_dt: Optional[date] = None
+            for fp in files[-2:]:
+                try:
+                    df_t = pd.read_parquet(fp, columns=[dcol])
+                    s_dt = pd.to_datetime(df_t[dcol], errors="coerce").dropna()
+                    if not s_dt.empty:
+                        cand_d = s_dt.max().date()
+                        if max_dt is None or cand_d > max_dt:
+                            max_dt = cand_d
+                except Exception:
+                    continue
+            if max_dt is None:
+                empty_tables.append(f"{tbl}({label})")
+                tables_out[tbl] = {"label": label, "files": len(files), "max_date": "", "age_days": None, "status": "EMPTY"}
+                continue
+            age_d = (ref_d - max_dt).days
+            is_stale = (max_age_d > 0 and age_d > max_age_d) or (tbl == "lockup" and max_dt < ref_d)
+            if is_stale:
+                stale_tables.append(f"{tbl}({label}:{max_dt.isoformat()})")
+            tables_out[tbl] = {
+                "label": label,
+                "files": len(files),
+                "max_date": max_dt.isoformat(),
+                "age_days": age_d,
+                "status": "STALE" if is_stale else "OK",
+            }
+        return {
+            "status": "WARN" if (stale_tables or empty_tables) else "OK",
+            "ref_date": ref_iso,
+            "tables": tables_out,
+            "stale_tables": stale_tables,
+            "empty_tables": empty_tables,
         }
 
     # ── 3. Individual K-Lines with Local Cache + Automatic Cross-Validation ──
@@ -1217,13 +1603,13 @@ class DataHub:
                 d_req_e = datetime.strptime(end[:10], "%Y-%m-%d").date()
                 d_min = datetime.strptime(min_d, "%Y-%m-%d").date()
                 d_max = datetime.strptime(max_d, "%Y-%m-%d").date()
+                req_last_td = datetime.strptime(
+                    self.get_prev_trading_day(end[:10], include_self=True), "%Y-%m-%d"
+                ).date()
                 if exact_end:
-                    req_last_td = datetime.strptime(
-                        self.get_prev_trading_day(end[:10], include_self=True), "%Y-%m-%d"
-                    ).date()
                     if d_min <= d_req_s + timedelta(days=7) and d_max >= req_last_td:
                         need_fetch = False
-                elif d_min <= d_req_s + timedelta(days=7) and d_max >= d_req_e - timedelta(days=4):
+                elif d_min <= d_req_s + timedelta(days=7) and d_max >= req_last_td:
                     need_fetch = False
 
         if need_fetch:
@@ -1231,6 +1617,7 @@ class DataHub:
             fetch_start = min(start[:10], str(df["date"].min())[:10] if not df.empty else start[:10])
             fetch_end = max(end[:10], str(df["date"].max())[:10] if not df.empty else end[:10])
             fetched = pd.DataFrame()
+            fetch_src = "tencent"
             try:
                 if prefix != "bj":
                     fetched = TencentAdapter.fetch_kline(
@@ -1241,6 +1628,7 @@ class DataHub:
 
             if fetched.empty and prefix != "bj":
                 try:
+                    fetch_src = "baostock"
                     fetched = BaostockAdapter.fetch_kline_and_valuation(
                         f"{prefix}{t}", start=fetch_start, end=fetch_end, adjust=adjust or "raw", is_index=is_index
                     )
@@ -1248,7 +1636,11 @@ class DataHub:
                     fetched = pd.DataFrame()
 
             if not fetched.empty:
-                if not df.empty:
+                # For QFQ/HFQ series, full-span Tencent fetch provides a consistent unified adjustment basis;
+                # never splice incompatible QFQ chunks across corporate actions!
+                if adjust in ("qfq", "hfq") and fetch_src == "tencent" and len(fetched) >= len(df):
+                    df = fetched.sort_values("date").reset_index(drop=True)
+                elif not df.empty:
                     df = (
                         pd.concat([df, fetched], ignore_index=True)
                         .drop_duplicates(subset=["date"], keep="last")
@@ -1264,14 +1656,17 @@ class DataHub:
 
         sub = df[(df["date"] >= start[:10]) & (df["date"] <= end[:10])].copy().reset_index(drop=True)
 
-        # Automatic anomaly scan & multi-source cross-validation if suspicious
+        # Automatic anomaly scan & multi-source cross-validation + reconciled price patching
         if verify_if_suspicious and not is_index and not sub.empty:
             anomalies = self.validator.scan_series_anomalies(sub, code=t)
             if anomalies:
-                # Cross-validate up to 3 most recent anomalous dates across independent sources
                 for anom in anomalies[-3:]:
-                    if anom.get("date"):
-                        self.cross_validate_stock_date(t, anom["date"])
+                    ad = anom.get("date")
+                    if ad:
+                        rec = self.cross_validate_stock_date(t, ad)
+                        if rec.status == "RECONCILED" and rec.reconciled_close and rec.reconciled_close > 0:
+                            mask_d = sub["date"].astype(str).str[:10] == str(ad)[:10]
+                            sub.loc[mask_d, "close"] = float(rec.reconciled_close)
 
         return sub
 
@@ -1818,27 +2213,122 @@ class DataHub:
             ]
         return rows
 
+    def _get_top10_insider_pct_map(self, codes: List[str], cutoff_iso: Optional[str] = None) -> Dict[str, float]:
+        """Returns {code6: non_free_float_pct} from local `var/data/em/top10_float` (holders >=5% or state/strategic)."""
+        if not self.legacy_var_dir:
+            return {}
+        t10_dir = self.legacy_var_dir / "em" / "top10_float"
+        if not t10_dir.exists():
+            return {}
+        target = {norm_ticker(c) for c in codes if c}
+        if not target:
+            return {}
+        cutoff = (cutoff_iso or date.today().isoformat())[:10]
+        if self._em_top10_float_cache is None:
+            frames = []
+            for fp in sorted(t10_dir.glob("*.parquet")):
+                try:
+                    frames.append(pd.read_parquet(fp))
+                except Exception:
+                    continue
+            if frames:
+                df_all = pd.concat(frames, ignore_index=True)
+                if "SECURITY_CODE" in df_all.columns:
+                    df_all["code6"] = df_all["SECURITY_CODE"].astype(str).str.slice(0, 6).str.zfill(6)
+                elif "code" in df_all.columns:
+                    df_all["code6"] = df_all["code"].astype(str).str.slice(0, 6).str.zfill(6)
+                else:
+                    df_all["code6"] = ""
+                dt_col = "END_DATE" if "END_DATE" in df_all.columns else ("REPORT_DATE" if "REPORT_DATE" in df_all.columns else "date")
+                df_all["rep_d"] = pd.to_datetime(df_all.get(dt_col), errors="coerce").dt.strftime("%Y-%m-%d").fillna("")
+                self._em_top10_float_cache = df_all
+            else:
+                self._em_top10_float_cache = pd.DataFrame()
+        df_c = self._em_top10_float_cache
+        if df_c is None or df_c.empty:
+            return {}
+        sub = df_c[(df_c["code6"].isin(target)) & ((df_c["rep_d"] == "") | (df_c["rep_d"] <= cutoff))]
+        if sub.empty:
+            return {}
+        ratio_col = next((c for c in ("HOLD_NUM_RATIO", "FREE_HOLDNUM_RATIO", "SHARES_RATIO", "RATIO") if c in sub.columns), None)
+        if not ratio_col:
+            return {}
+        out: Dict[str, float] = {}
+        for c6, grp in sub.groupby("code6"):
+            latest_d = grp["rep_d"].max()
+            g_lat = grp[grp["rep_d"] == latest_d]
+            ratios = pd.to_numeric(g_lat[ratio_col], errors="coerce").fillna(0.0)
+            # CSIndex excludes >=5% strategic/state/insider holders from A-share free-float
+            non_ff = float(ratios[ratios >= 5.0].sum())
+            if 0.0 < non_ff < 95.0:
+                out[str(c6)] = non_ff
+        return out
+
+    def _estimate_local_ff_and_adv(self, codes: List[str], as_of_iso: str, insider_map: Dict[str, float]) -> Dict[str, Tuple[float, float, float]]:
+        """Returns {code6: (ff_yi, adv20_yi, last_close)} from local var/data before any heuristic fallback."""
+        from carbon_quant.factors.library import FactorLibrary
+
+        out: Dict[str, Tuple[float, float, float]] = {}
+        clean = sorted({norm_ticker(c) for c in codes if c})
+        if not clean:
+            return out
+        sh_df = self.get_shares_as_of(clean, as_of_iso)
+        sh_map = sh_df.set_index("code").to_dict("index") if not sh_df.empty else {}
+        var_daily = (self.legacy_var_dir / "daily") if (self.has_var_warehouse() and self.legacy_var_dir is not None) else None
+        for c6 in clean:
+            px, adv20 = 0.0, 0.0
+            if var_daily is not None:
+                mkt = "SH" if c6.startswith(("6", "5", "9")) else ("BJ" if c6.startswith(("4", "8", "92")) else "SZ")
+                fp = var_daily / f"{c6}.{mkt}.parquet"
+                if fp.exists():
+                    try:
+                        d_df = pd.read_parquet(fp, columns=["date", "close", "amount"])
+                        d_df["d"] = pd.to_datetime(d_df["date"]).dt.strftime("%Y-%m-%d")
+                        d_df = d_df[d_df["d"] <= as_of_iso[:10]].sort_values("d").tail(20)
+                        if not d_df.empty:
+                            px = float(pd.to_numeric(d_df["close"], errors="coerce").dropna().iloc[-1] or 0.0)
+                            adv20 = float(pd.to_numeric(d_df["amount"], errors="coerce").dropna().mean() or 0.0) / 1e8
+                    except Exception:
+                        pass
+            sh_rec = sh_map.get(c6) or {}
+            tot_sh = float(sh_rec.get("total_shares") or 0.0)
+            unl_sh = float(sh_rec.get("unlimited_shares") or tot_sh)
+            if px > 0 and tot_sh > 0:
+                ins_pct = float(insider_map.get(c6, 0.0))
+                raw_ratio = min(1.0, max(0.01, (unl_sh / tot_sh) * (1.0 - ins_pct / 100.0) if ins_pct > 0 else (unl_sh / tot_sh)))
+                tiered = FactorLibrary.csindex_free_float_ratio(raw_ratio)
+                ff_yi = (px * tot_sh / 1e8) * tiered
+            else:
+                ff_yi = 0.0
+            if px > 0 or ff_yi > 0 or adv20 > 0:
+                out[c6] = (ff_yi, adv20, px)
+        return out
+
     def compute_official_cross_index_flow_ledger(
         self,
         cycle_id: str,
         as_of_date: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Computes comprehensive cross-index passive flow netting across all 10 officially adjusted
-        A-share CSIndex/SSE benchmarks (`000300`, `000905`, `000852`, `000510`, `000903`, `930050`,
-        `000016`, `000010`, `000009`, `000688`), combining official additions/removals with real
-        index passive tracking AUM and free-float / actual constituent weights.
+        Computes comprehensive cross-index passive flow netting across all 13 major A-share
+        CSIndex/SSE/CNI benchmarks (`000300`, `000688`, `399006`, `000510`, `000905`, `000852`,
+        `000016`, `930050`, `000010`, `000903`, `000009`, `H30269`, `000922`), using calibrated
+        true CSIndex free-float denominators and symmetric migration weighting.
         """
         from carbon_quant.factors.library import FactorLibrary
         from carbon_quant.universes import get_index_registry
 
         reg = get_index_registry()
         cyc = next((c for c in reg.get_csi_cycles(include_upcoming=True) if c.cycle_id == cycle_id), None)
+        ref_d = (as_of_date or date.today().isoformat())[:10]
         events = self.get_official_rebalance_events(cycle_id)
-        tracked_order = ["000300", "000688", "000510", "000905", "000852", "000016", "930050", "000010", "000903", "000009"]
+        tracked_order = [
+            "000300", "000688", "399006", "000510", "000905", "000852",
+            "000016", "930050", "000010", "000903", "000009", "H30269", "000922",
+        ]
         aum_map = self.get_total_passive_aum_by_index()
 
-        # Load review-period features for free-float market cap + ADV20 + current membership baseline
+        # Load review-period features for ADV20 & local close fallback
         feat_map: Dict[str, Dict[str, Any]] = {}
         snap_p = self.index_dir / f"cycle_features_v2_{cycle_id}.parquet"
         if snap_p.exists():
@@ -1849,34 +2339,55 @@ class DataHub:
             except Exception:
                 pass
 
-        # Load current official weights per index (local-first, non-blocking) for accurate removal outflow & index FF denom
+        defaults_ff = {
+            "000300": 215000.0, "000510": 225000.0, "000905": 62000.0, "000852": 52000.0,
+            "000688": 31000.0, "399006": 65000.0, "000903": 128000.0, "930050": 88000.0,
+            "000016": 105000.0, "000010": 158000.0, "000009": 34000.0, "H30269": 48000.0,
+            "000922": 55000.0,
+        }
         weight_maps: Dict[str, Dict[str, float]] = {}
         ff_denom_map: Dict[str, float] = {}
+        # Calibrate true index free-float denominator from constituent weights * free-float mcap
+        top_weight_codes: List[str] = []
+        raw_weights_df: Dict[str, pd.DataFrame] = {}
         for idx_c in tracked_order:
             w_by_code: Dict[str, float] = {}
             try:
                 wdf = self.get_index_weights_current(idx_c, allow_network=False)
                 if wdf is not None and not wdf.empty:
+                    raw_weights_df[idx_c] = wdf
                     for r in wdf.to_dict("records"):
-                        w_by_code[str(r["code"])[:6].zfill(6)] = float(r.get("weight_pct") or 0.0)
+                        c6 = str(r["code"])[:6].zfill(6)
+                        w_by_code[c6] = float(r.get("weight_pct") or 0.0)
+                    top_weight_codes.extend(wdf.sort_values("weight_pct", ascending=False).head(20)["code"].astype(str).str[:6].tolist())
             except Exception:
                 pass
             weight_maps[idx_c] = w_by_code
-            # Estimate total index free-float denominator (亿元)
-            if idx_c == "000300" and feat_map:
-                ff_denom_map[idx_c] = sum(float(v.get("free_float_mcap_yi") or 0.0) for v in feat_map.values() if v.get("in_300_before") == 1) or 190000.0
-            elif idx_c == "000905" and feat_map:
-                ff_denom_map[idx_c] = sum(float(v.get("free_float_mcap_yi") or 0.0) for v in feat_map.values() if v.get("in_500_before") == 1) or 58000.0
-            else:
-                defaults_ff = {
-                    "000300": 190000.0, "000905": 58000.0, "000852": 52000.0, "000510": 185000.0,
-                    "000903": 115000.0, "930050": 82000.0, "000016": 98000.0, "000010": 152000.0,
-                    "000009": 32000.0, "000688": 21000.0,
-                }
-                ff_denom_map[idx_c] = defaults_ff.get(idx_c, 60000.0)
 
         active_events = [e for e in events if e.get("action") in ("add", "remove") and e.get("index_code") in tracked_order]
         all_codes = sorted({str(e["code"])[:6].zfill(6) for e in active_events})
+        insider_all = self._get_top10_insider_pct_map(list(set(all_codes + top_weight_codes)), cutoff_iso=ref_d)
+        local_stats = self._estimate_local_ff_and_adv(list(set(all_codes + top_weight_codes)), ref_d, insider_all)
+
+        for idx_c in tracked_order:
+            w_map = weight_maps[idx_c]
+            implied_denoms: List[float] = []
+            for c6, w_pct in w_map.items():
+                if w_pct < 0.25:
+                    continue
+                ff_c = (local_stats.get(c6) or (0.0, 0.0, 0.0))[0]
+                if ff_c <= 0:
+                    ff_c = float((feat_map.get(c6) or {}).get("free_float_mcap_yi") or 0.0)
+                if ff_c > 10.0:
+                    implied_denoms.append(ff_c / (w_pct / 100.0))
+            if len(implied_denoms) >= 5:
+                med_denom = float(np.median(implied_denoms))
+                # Sanity guard against outlier weighting caps
+                base_def = defaults_ff.get(idx_c, 60000.0)
+                ff_denom_map[idx_c] = float(np.clip(med_denom, base_def * 0.45, base_def * 2.2))
+            else:
+                ff_denom_map[idx_c] = defaults_ff.get(idx_c, 60000.0)
+
         live_q: Dict[str, Dict[str, Any]] = {}
         try:
             if all_codes:
@@ -1895,6 +2406,8 @@ class DataHub:
                 "index_code": idx_c,
                 "name": defn.name,
                 "passive_aum_yi": round(aum_yi, 1),
+                "ff_denom_yi": round(ff_denom_map[idx_c], 0),
+                "etf_net_flow_5d_yi": float((aum_map.get(idx_c) or {}).get("etf_net_flow_5d_yi") or 0.0),
                 "add_count": len(adds_c),
                 "remove_count": len(rems_c),
                 "reserve_count": len(res_c),
@@ -1911,13 +2424,18 @@ class DataHub:
             aum_yi = float((aum_map.get(idx_c) or {}).get("total_passive_aum_yi") or 0.0)
             f_row = feat_map.get(c6) or {}
             q_row = live_q.get(c6) or {}
+            loc_ff, loc_adv, loc_px = local_stats.get(c6, (0.0, 0.0, 0.0))
 
-            # Determine free-float market cap (亿元) & ADV20 (亿元)
+            # Symmetric CSIndex free-float market cap (亿元): live quote + insider exclusion > local PIT > feature map
             q_flt_yi = float(q_row.get("float_mcap_yi") or 0.0)
             q_tot_yi = float(q_row.get("mcap_yi") or 0.0)
+            ins_pct = float(insider_all.get(c6, 0.0))
             if q_flt_yi > 0 and q_tot_yi > 0:
-                tiered_ff = FactorLibrary.csindex_free_float_ratio(min(1.0, q_flt_yi / q_tot_yi))
+                eff_flt_ratio = (q_flt_yi / q_tot_yi) * (1.0 - ins_pct / 100.0 if ins_pct > 0 and q_flt_yi / q_tot_yi > 0.7 else 1.0)
+                tiered_ff = FactorLibrary.csindex_free_float_ratio(min(1.0, max(0.01, eff_flt_ratio)))
                 ff_yi = q_tot_yi * tiered_ff
+            elif loc_ff > 0:
+                ff_yi = loc_ff
             else:
                 ff_yi = float(f_row.get("free_float_mcap_yi") or 0.0)
             if ff_yi <= 0:
@@ -1925,9 +2443,9 @@ class DataHub:
 
             adv_yi = float(f_row.get("adv20_yi") or 0.0)
             if adv_yi <= 0:
-                adv_yi = max(0.25, float(q_row.get("amount_rmb") or 1e8) / 1e8)
+                adv_yi = loc_adv if loc_adv > 0 else max(0.25, float(q_row.get("amount_rmb") or 1e8) / 1e8)
 
-            # Weight estimate: exact official constituent weight for removals if available, else FF ratio capped
+            # Weight estimate: use official constituent weight for removals if present, else symmetric FF ratio
             if act == "remove" and c6 in weight_maps.get(idx_c, {}):
                 est_w_pct = float(weight_maps[idx_c][c6])
             else:
@@ -1942,7 +2460,7 @@ class DataHub:
                 {
                     "code": c6,
                     "name": str(q_row.get("name") or ev.get("name") or f_row.get("name") or c6),
-                    "current_price": round(float(q_row.get("price") or q_row.get("last_close") or f_row.get("signal_price") or f_row.get("close") or 0.0), 2),
+                    "current_price": round(float(q_row.get("price") or q_row.get("last_close") or loc_px or f_row.get("signal_price") or f_row.get("close") or 0.0), 2),
                     "adv20_yi": round(adv_yi, 2),
                     "free_float_mcap_yi": round(ff_yi, 1),
                     "gross_inflow_yi": 0.0,
@@ -1993,53 +2511,170 @@ class DataHub:
             "by_code": by_code,
         }
 
+    def get_active_index_deletion_shield(self, as_of_date: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
+        """
+        Cross-Index Deletion Risk Shield (#33):
+        Returns {code6: risk_meta} for stocks currently under confirmed or imminent passive-index deletion
+        selling pressure (official remove events with net outflow <= -0.3亿 from announce through E+2,
+        plus clear pre-announce buffer-break candidates).
+        """
+        from carbon_quant.universes import get_index_registry
+
+        ref_d = (as_of_date or date.today().isoformat())[:10]
+        reg = get_index_registry()
+        out: Dict[str, Dict[str, Any]] = {}
+        try:
+            cyc_meta = reg.get_active_or_next_cycle(ref_d)
+            cyc_id = str(cyc_meta.get("cycle_id") or "")
+            eff_d = str(cyc_meta.get("effective_date") or "")
+            ann_d = str(cyc_meta.get("announce_date") or "")
+        except Exception:
+            return out
+        if not cyc_id:
+            return out
+
+        eff_plus = (date.fromisoformat(eff_d) + timedelta(days=4)).isoformat() if eff_d else ref_d
+        if ref_d <= eff_plus:
+            evs = self.get_official_rebalance_events(cyc_id)
+            if evs and ref_d >= (ann_d or ""):
+                try:
+                    ledger = self.compute_official_cross_index_flow_ledger(cyc_id, as_of_date=ref_d)
+                    for c6, rec in (ledger.get("by_code") or {}).items():
+                        net_f = float(rec.get("net_passive_flow_yi") or 0.0)
+                        imp_d = float(rec.get("flow_impact_days") or 0.0)
+                        if net_f <= -0.30 and rec.get("outflow_indices"):
+                            out[str(c6)[:6].zfill(6)] = {
+                                "status": "CONFIRMED_DELETION",
+                                "cycle_id": cyc_id,
+                                "net_passive_flow_yi": round(net_f, 2),
+                                "flow_impact_days": round(imp_d, 2),
+                                "summary": str(rec.get("flow_summary_text") or ""),
+                                "ev_penalty_pct": round(float(np.clip(abs(imp_d) * 1.4, 1.5, 4.5)), 2),
+                                "hard_veto": bool(net_f <= -0.80 or imp_d <= -0.80),
+                            }
+                except Exception:
+                    pass
+            # Also check pre-announce borderline buffer break in cached features
+            snap_p = self.index_dir / f"cycle_features_v2_{cyc_id}.parquet"
+            if snap_p.exists() and not out:
+                try:
+                    fdf = pd.read_parquet(snap_p)
+                    del_mask = ((fdf.get("in_300_before", 0) == 1) & (fdf.get("rank_300", 0) > 360)) | (
+                        (fdf.get("in_500_before", 0) == 1) & (fdf.get("rank_500", 0) > 960)
+                    )
+                    for r in fdf[del_mask].to_dict("records"):
+                        c6 = str(r["code"])[:6].zfill(6)
+                        out[c6] = {
+                            "status": "PRE_ANNOUNCE_RISK_DEL",
+                            "cycle_id": cyc_id,
+                            "net_passive_flow_yi": -1.0,
+                            "flow_impact_days": -0.5,
+                            "summary": "预判可能被沪深300/中证500剔除（跌破缓冲区）",
+                            "ev_penalty_pct": 1.6,
+                            "hard_veto": False,
+                        }
+                except Exception:
+                    pass
+        return out
+
     # ── 6. Passive ETF Tracking Scale / AUM (Local-First) ────────────────────
     def get_index_etf_aum(self, force_refresh: bool = False) -> pd.DataFrame:
         pq_path = self.etf_dir / "etf_aum_latest.parquet"
+        hist_path = self.etf_dir / "etf_shares_daily.parquet"
         expected_idxs = set(INDEX_TRACKING_ETFS.keys())
-        if pq_path.exists() and not force_refresh:
+        cached_df = pd.read_parquet(pq_path) if pq_path.exists() else pd.DataFrame()
+        if not cached_df.empty and not force_refresh:
             age_hours = (time.time() - pq_path.stat().st_mtime) / 3600.0
-            if age_hours < 12.0:
-                cached_df = pd.read_parquet(pq_path)
-                if not cached_df.empty and expected_idxs.issubset(set(cached_df["index_code"].astype(str).unique())):
-                    return cached_df
+            if age_hours < 12.0 and expected_idxs.issubset(set(cached_df["index_code"].astype(str).unique())):
+                return cached_df
 
         today = datetime.now(SHANGHAI_TZ).date()
         recent_candidates = [(today - timedelta(days=i)).isoformat() for i in range(0, 8)]
+        df = pd.DataFrame()
         try:
             df = ExchangeETFAdapter.fetch_index_tracking_aum(recent_candidates)
         except Exception:
-            df = pd.read_parquet(pq_path) if pq_path.exists() else pd.DataFrame()
+            df = cached_df.copy()
+
+        if not df.empty and not cached_df.empty:
+            # Guard against transient SSE/SZSE 0-share failures overwriting valid historical AUM
+            prev_map = cached_df.set_index("etf_code").to_dict("index")
+            for idx_r, row_r in df.iterrows():
+                if float(row_r.get("aum_yi") or 0.0) <= 0.0 and str(row_r["etf_code"]) in prev_map:
+                    prev = prev_map[str(row_r["etf_code"])]
+                    if float(prev.get("aum_yi") or 0.0) > 0:
+                        df.at[idx_r, "shares_10k"] = float(prev.get("shares_10k") or 0.0)
+                        df.at[idx_r, "price"] = float(prev.get("price") or row_r.get("price") or 0.0)
+                        df.at[idx_r, "aum_yi"] = float(prev["aum_yi"])
+                        df.at[idx_r, "source"] = "preserved_prev_aum"
+
         if not df.empty:
             df.to_parquet(pq_path, index=False)
+            # Persist daily ETF share history for 5d/10d creation/redemption flow momentum (#35)
+            try:
+                snap_cols = ["date", "index_code", "etf_code", "shares_10k", "price", "aum_yi"]
+                valid_df = df[df["aum_yi"] > 0][snap_cols].copy()
+                if not valid_df.empty:
+                    if hist_path.exists():
+                        old_h = pd.read_parquet(hist_path)
+                        merged_h = pd.concat([old_h, valid_df], ignore_index=True)
+                    else:
+                        merged_h = valid_df
+                    merged_h = merged_h.drop_duplicates(subset=["date", "index_code", "etf_code"], keep="last").sort_values(["date", "index_code", "etf_code"]).reset_index(drop=True)
+                    merged_h.to_parquet(hist_path, index=False)
+            except Exception:
+                pass
         return df
 
     def get_total_passive_aum_by_index(self, off_exchange_multiplier: float = 1.18) -> Dict[str, Dict[str, Any]]:
         """
         Returns total passive tracking fund scale (亿元 RMB) per index, including on-exchange ETFs,
-        off-exchange ETF feeder & index mutual funds (~18% institutional add-on), and documented
-        offshore HK tracker baselines for cross-border HK flagship indices (HSTECH / HSI / HSCEI).
+        off-exchange ETF feeder & index mutual funds (~18% institutional add-on), documented offshore
+        HK tracker baselines, and 5-day/10-day ETF creation/redemption net flows (`etf_shares_daily.parquet`).
         """
         df = self.get_index_etf_aum()
+        flow_5d_by_idx: Dict[str, float] = {}
+        hist_path = self.etf_dir / "etf_shares_daily.parquet"
+        if hist_path.exists():
+            try:
+                hdf = pd.read_parquet(hist_path)
+                if not hdf.empty:
+                    hdf = hdf.sort_values(["etf_code", "date"])
+                    for idx_c, grp_i in hdf.groupby("index_code"):
+                        dates_u = sorted(grp_i["date"].astype(str).unique())
+                        if len(dates_u) >= 2:
+                            d_now = dates_u[-1]
+                            d_prev = dates_u[max(0, len(dates_u) - 6)]
+                            g_now = grp_i[grp_i["date"] == d_now].set_index("etf_code")
+                            g_prv = grp_i[grp_i["date"] == d_prev].set_index("etf_code")
+                            net_flow_yi = 0.0
+                            for ec in g_now.index.intersection(g_prv.index):
+                                d_sh = float(g_now.at[ec, "shares_10k"]) - float(g_prv.at[ec, "shares_10k"])
+                                px_now = float(g_now.at[ec, "price"] or g_prv.at[ec, "price"] or 0.0)
+                                net_flow_yi += (d_sh * px_now) / 10000.0
+                            flow_5d_by_idx[str(idx_c)] = round(net_flow_yi, 2)
+            except Exception:
+                pass
+
         fallbacks: Dict[str, Dict[str, Any]] = {
-            "000300": {"etf_aum_yi": 5600.0, "total_passive_aum_yi": 6608.0, "etf_count": 8},
-            "000510": {"etf_aum_yi": 1850.0, "total_passive_aum_yi": 2183.0, "etf_count": 8},
-            "000688": {"etf_aum_yi": 2050.0, "total_passive_aum_yi": 2419.0, "etf_count": 4},
-            "399006": {"etf_aum_yi": 1400.0, "total_passive_aum_yi": 1652.0, "etf_count": 4},
-            "000905": {"etf_aum_yi": 1150.0, "total_passive_aum_yi": 1357.0, "etf_count": 6},
-            "000852": {"etf_aum_yi": 950.0, "total_passive_aum_yi": 1121.0, "etf_count": 4},
-            "000016": {"etf_aum_yi": 550.0, "total_passive_aum_yi": 649.0, "etf_count": 3},
-            "000010": {"etf_aum_yi": 320.0, "total_passive_aum_yi": 378.0, "etf_count": 4},
-            "000009": {"etf_aum_yi": 55.0, "total_passive_aum_yi": 65.0, "etf_count": 1},
-            "930050": {"etf_aum_yi": 380.0, "total_passive_aum_yi": 448.0, "etf_count": 5},
-            "000903": {"etf_aum_yi": 135.0, "total_passive_aum_yi": 159.0, "etf_count": 2},
-            "H30269": {"etf_aum_yi": 460.0, "total_passive_aum_yi": 543.0, "etf_count": 3},
-            "000922": {"etf_aum_yi": 340.0, "total_passive_aum_yi": 401.0, "etf_count": 3},
-            "HSTECH": {"etf_aum_yi": 1200.0, "total_passive_aum_yi": 2680.0, "etf_count": 6, "offshore_passive_yi": 1250.0},
-            "931637": {"etf_aum_yi": 320.0, "total_passive_aum_yi": 378.0, "etf_count": 3},
-            "931573": {"etf_aum_yi": 140.0, "total_passive_aum_yi": 165.0, "etf_count": 3},
-            "HSI": {"etf_aum_yi": 120.0, "total_passive_aum_yi": 2092.0, "etf_count": 2, "offshore_passive_yi": 1950.0},
-            "HSCEI": {"etf_aum_yi": 110.0, "total_passive_aum_yi": 810.0, "etf_count": 2, "offshore_passive_yi": 680.0},
+            "000300": {"etf_aum_yi": 5600.0, "total_passive_aum_yi": 6608.0, "etf_count": 8, "etf_net_flow_5d_yi": 0.0},
+            "000510": {"etf_aum_yi": 1850.0, "total_passive_aum_yi": 2183.0, "etf_count": 11, "etf_net_flow_5d_yi": 0.0},
+            "000688": {"etf_aum_yi": 2050.0, "total_passive_aum_yi": 2419.0, "etf_count": 4, "etf_net_flow_5d_yi": 0.0},
+            "399006": {"etf_aum_yi": 1400.0, "total_passive_aum_yi": 1652.0, "etf_count": 4, "etf_net_flow_5d_yi": 0.0},
+            "000905": {"etf_aum_yi": 1150.0, "total_passive_aum_yi": 1357.0, "etf_count": 6, "etf_net_flow_5d_yi": 0.0},
+            "000852": {"etf_aum_yi": 950.0, "total_passive_aum_yi": 1121.0, "etf_count": 4, "etf_net_flow_5d_yi": 0.0},
+            "000016": {"etf_aum_yi": 550.0, "total_passive_aum_yi": 649.0, "etf_count": 3, "etf_net_flow_5d_yi": 0.0},
+            "000010": {"etf_aum_yi": 320.0, "total_passive_aum_yi": 378.0, "etf_count": 4, "etf_net_flow_5d_yi": 0.0},
+            "000009": {"etf_aum_yi": 55.0, "total_passive_aum_yi": 65.0, "etf_count": 1, "etf_net_flow_5d_yi": 0.0},
+            "930050": {"etf_aum_yi": 380.0, "total_passive_aum_yi": 448.0, "etf_count": 5, "etf_net_flow_5d_yi": 0.0},
+            "000903": {"etf_aum_yi": 135.0, "total_passive_aum_yi": 159.0, "etf_count": 2, "etf_net_flow_5d_yi": 0.0},
+            "H30269": {"etf_aum_yi": 460.0, "total_passive_aum_yi": 543.0, "etf_count": 3, "etf_net_flow_5d_yi": 0.0},
+            "000922": {"etf_aum_yi": 340.0, "total_passive_aum_yi": 401.0, "etf_count": 4, "etf_net_flow_5d_yi": 0.0},
+            "HSTECH": {"etf_aum_yi": 1200.0, "total_passive_aum_yi": 2680.0, "etf_count": 6, "offshore_passive_yi": 1250.0, "etf_net_flow_5d_yi": 0.0},
+            "931637": {"etf_aum_yi": 320.0, "total_passive_aum_yi": 378.0, "etf_count": 3, "etf_net_flow_5d_yi": 0.0},
+            "931573": {"etf_aum_yi": 140.0, "total_passive_aum_yi": 165.0, "etf_count": 3, "etf_net_flow_5d_yi": 0.0},
+            "HSI": {"etf_aum_yi": 120.0, "total_passive_aum_yi": 2092.0, "etf_count": 2, "offshore_passive_yi": 1950.0, "etf_net_flow_5d_yi": 0.0},
+            "HSCEI": {"etf_aum_yi": 110.0, "total_passive_aum_yi": 810.0, "etf_count": 2, "offshore_passive_yi": 680.0, "etf_net_flow_5d_yi": 0.0},
         }
         if df.empty:
             return fallbacks
@@ -2054,6 +2689,7 @@ class DataHub:
                 "etf_aum_yi": round(etf_sum, 2),
                 "offshore_passive_yi": round(offshore_yi, 2),
                 "total_passive_aum_yi": round(tot_yi, 2),
+                "etf_net_flow_5d_yi": flow_5d_by_idx.get(idx_s, 0.0),
                 "etf_count": int(len(grp)),
                 "top_etfs": grp.sort_values("aum_yi", ascending=False)[["etf_code", "etf_name", "aum_yi"]].to_dict("records"),
             }
@@ -2173,6 +2809,10 @@ class DataHub:
                         raise
                     finally:
                         conn.close()
+                # For any missing codes skipped by a failed batch, preserve stale cache rather than writing zeros
+                for c in missing:
+                    if c not in fetched and c in cached_map:
+                        out[c] = cached_map[c]
             except Exception:
                 # Fallback to stale cached rows if network unavailable
                 for c in missing:

@@ -63,17 +63,20 @@ class CrossSectionalMomentumStrategy(BaseQuantStrategy):
                 if len(sub) < 25 or int(sub["is_st"].iloc[-1]) == 1:
                     continue
                 rets = (sub["close"].values / sub["preclose"].replace(0, np.nan).values) - 1.0
-                rets = rets[np.isfinite(rets)]
-                if len(rets) < 20:
+                rets = np.where(np.isfinite(rets), np.clip(rets, -0.90, 3.0), np.nan)
+                valid_rets = rets[np.isfinite(rets)]
+                if len(valid_rets) < 20:
                     continue
-                vol60 = float(np.std(rets))
+                vol60 = float(np.std(valid_rets))
                 if vol60 <= 0.005:  # exclude suspended/flat anomalies
                     continue
                 turn20 = float(np.nanmean(sub["turnover_pct"].values[-20:]))
                 if not np.isfinite(turn20) or turn20 <= 0.05:
                     continue
-                r60 = float(sub["close"].iloc[-1] / sub["close"].iloc[0] - 1.0)
-                r5 = float(sub["close"].iloc[-1] / sub["close"].iloc[-min(6, len(sub))] - 1.0)
+                # Split/dividend-adjusted compound returns via close / preclose chaining
+                dr_fill = np.where(np.isfinite(rets), rets, 0.0)
+                r60 = float(np.prod(1.0 + dr_fill) - 1.0)
+                r5 = float(np.prod(1.0 + dr_fill[-min(5, len(dr_fill)):]) - 1.0)
                 adv20_yi = float(np.nanmean(sub["amount"].values[-20:])) / 1e8
                 rows.append(
                     {
@@ -105,14 +108,16 @@ class CrossSectionalMomentumStrategy(BaseQuantStrategy):
                 for r in df_f.to_dict("records"):
                     r60 = float(r["close"] / r["p0"] - 1.0)
                     r5 = float(r["close"] / r["p5"] - 1.0)
+                    amt_yi = max(0.05, float(r.get("amount") or 0.0) / 1e8)
+                    q_turn = float(r.get("turnover_pct") or 0.0)
                     rows.append(
                         {
                             "code": str(r["code"]),
                             "name": str(r["name"]),
                             "market": str(r["market"]).upper(),
                             "close": float(r["close"]),
-                            "adv20_yi": max(0.1, float(r["amount"]) / 1e8),
-                            "turn20": max(0.2, float(r["amount"]) / 1e8),
+                            "adv20_yi": amt_yi,
+                            "turn20": q_turn if q_turn > 0 else max(0.2, 2.0 / max(amt_yi, 0.2)),
                             "vol60": max(0.01, abs(r5) + 0.015),
                             "ret_60": r60,
                             "ret_5": r5,

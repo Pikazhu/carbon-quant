@@ -148,7 +148,9 @@ def _corr_1d(x: np.ndarray, y: np.ndarray) -> float:
 
 
 def _cs_rank_z(arr: np.ndarray) -> np.ndarray:
-    """Cross-sectional rank-to-std [-1.732, +1.732] strictly inside U3 universe."""
+    """Cross-sectional tie-safe rank-to-std [-1.732, +1.732] strictly inside U3 universe."""
+    from scipy.stats import rankdata
+
     n, d = arr.shape
     out = np.zeros((n, d), dtype=np.float32)
     if n == 0:
@@ -156,14 +158,13 @@ def _cs_rank_z(arr: np.ndarray) -> np.ndarray:
     for j in range(d):
         col = arr[:, j].astype(np.float64)
         fin = np.isfinite(col)
-        if int(fin.sum()) < 5:
+        m = int(fin.sum())
+        if m < 5:
             continue
-        med = float(np.median(col[fin]))
-        col = np.where(fin, col, med)
-        order = np.argsort(col)
-        ranks = np.empty(n, dtype=np.float64)
-        ranks[order] = (np.arange(n) + 0.5) / n
-        out[:, j] = ((ranks - 0.5) * 3.4641016).astype(np.float32)
+        r_valid = (rankdata(col[fin], method="average") - 0.5) / float(m)
+        z_valid = (r_valid - 0.5) * 3.4641016
+        out[fin, j] = z_valid.astype(np.float32)
+        out[~fin, j] = 0.0  # Explicit neutral center for missing values
     return out
 
 
@@ -287,12 +288,13 @@ def attach_pit_fundamentals_to_frame(
     else:
         df["pit_holder_num_chg"] = np.nan
 
-    # 4. em/goodwill (strict NOTICE_DATE < dt, sorted by notice_dt + rep_dt)
+    # 4. em/goodwill (strict NOTICE_DATE < dt, sorted by notice_dt + rep_dt; negative equity maps to 9.99 hard veto!)
     gw = _concat_em_files(var_dir, "goodwill", ["code", "NOTICE_DATE", "REPORT_DATE", "SUMSHEQUITY_RATIO"], recent_files_only=recent_files_only)
     if not gw.empty:
         gw["notice_dt"] = _to_dt_ns(gw["NOTICE_DATE"])
         gw["rep_dt"] = _to_dt_ns(gw["REPORT_DATE"]) if "REPORT_DATE" in gw.columns else gw["notice_dt"]
-        gw["pit_goodwill_ratio"] = pd.to_numeric(gw["SUMSHEQUITY_RATIO"], errors="coerce").clip(0, 2.0)
+        raw_gw_r = pd.to_numeric(gw["SUMSHEQUITY_RATIO"], errors="coerce")
+        gw["pit_goodwill_ratio"] = np.where(raw_gw_r < 0, 9.99, raw_gw_r.clip(0, 2.0))
         gw = gw.dropna(subset=["code", "notice_dt"]).sort_values(["notice_dt", "rep_dt"]).drop_duplicates(subset=["code", "notice_dt"], keep="last")
         df = pd.merge_asof(
             df, gw[["code", "notice_dt", "pit_goodwill_ratio"]],
@@ -321,12 +323,16 @@ def attach_pit_fundamentals_to_frame(
     else:
         df["pit_lhb_org_net"] = 0.0
 
-    # 6. Informational risk badges (lockup >=5% in next 30d & holder reduction in past 30d)
-    lk = _concat_em_files(var_dir, "lockup", ["code", "FREE_DATE", "FREE_RATIO", "TOTAL_RATIO"], recent_files_only=recent_files_only)
+    # 6. Informational risk badges (lockup >=5% summing multi-tranches on FREE_DATE in next 30d & holder reduction in past 30d)
+    lk = _concat_em_files(var_dir, "lockup", ["code", "FREE_DATE", "FREE_RATIO", "TOTAL_RATIO", "TOTALSHARES_RATIO"], recent_files_only=recent_files_only)
     if not lk.empty:
         lk["free_dt"] = _to_dt_ns(lk["FREE_DATE"])
-        lk["ratio"] = pd.to_numeric(lk["TOTAL_RATIO"], errors="coerce").fillna(pd.to_numeric(lk["FREE_RATIO"], errors="coerce")).fillna(0.0)
-        lk = lk[(lk["ratio"] >= 0.05) & lk["free_dt"].notna()][["code", "free_dt", "ratio"]].sort_values("free_dt")
+        r_tot = pd.to_numeric(lk.get("TOTALSHARES_RATIO"), errors="coerce") if "TOTALSHARES_RATIO" in lk.columns else pd.Series(np.nan, index=lk.index)
+        r_old = pd.to_numeric(lk.get("TOTAL_RATIO"), errors="coerce") if "TOTAL_RATIO" in lk.columns else pd.Series(np.nan, index=lk.index)
+        r_free = pd.to_numeric(lk.get("FREE_RATIO"), errors="coerce") if "FREE_RATIO" in lk.columns else pd.Series(np.nan, index=lk.index)
+        lk["ratio"] = r_tot.fillna(r_old).fillna(r_free).fillna(0.0)
+        lk = lk[lk["free_dt"].notna() & (lk["ratio"] > 0)].groupby(["code", "free_dt"], as_index=False)["ratio"].sum()
+        lk = lk[lk["ratio"] >= 0.05][["code", "free_dt", "ratio"]].sort_values("free_dt")
         if not lk.empty:
             df = pd.merge_asof(
                 df, lk.rename(columns={"ratio": "pit_lockup_30d"}),
@@ -503,7 +509,7 @@ def _extract_single_stock_features_from_df(
 
         with np.errstate(divide="ignore", invalid="ignore"):
             dr = np.where((p_a > 0) & np.isfinite(c_a), c_a / p_a - 1.0, np.nan)
-            dr_clean = np.where(np.isfinite(dr), np.clip(dr, -0.25, 0.25), 0.0)
+            dr_clean = np.where(np.isfinite(dr), np.clip(dr, -0.90, 3.0), 0.0)
             tri = np.cumprod(1.0 + dr_clean)
             vwap = np.where((v_a > 0) & (amt_a > 0), amt_a / v_a, c_a)
             ogap = np.where((p_a > 0) & np.isfinite(o_a), o_a / p_a - 1.0, np.nan)
@@ -803,7 +809,7 @@ class U3MidSmallMultiFactorStrategy(BaseQuantStrategy):
 
                 with np.errstate(divide="ignore", invalid="ignore"):
                     dr = np.where((p_a > 0) & np.isfinite(c_a), c_a / p_a - 1.0, np.nan)
-                    dr_clean = np.where(np.isfinite(dr), np.clip(dr, -0.25, 0.25), 0.0)
+                    dr_clean = np.where(np.isfinite(dr), np.clip(dr, -0.90, 3.0), 0.0)
                     tri = np.cumprod(1.0 + dr_clean)
                     fcap_yi = np.where((t_a > 0.01) & (amt_a > 0), (amt_a / (t_a / 100.0)) / 1e8, np.nan)
                     vwap = np.where((v_a > 0) & (amt_a > 0), amt_a / v_a, c_a)
@@ -836,10 +842,11 @@ class U3MidSmallMultiFactorStrategy(BaseQuantStrategy):
                     fcap_val = float(np.median(fc_valid))
                     if fcap_val < 20.0 or fcap_val > 250.0:
                         continue
-                    # Executable T+1 open -> T+11 open forward return
+                    # Executable T+1 open -> T+11 open forward return (preserve left-tail plunges & long suspensions!)
                     x_i = ent_i + 10
                     found = False
-                    for sh in range(6):
+                    max_wait = min(120, (n_d - 1) - x_i)
+                    for sh in range(max_wait + 1):
                         xi = x_i + sh
                         if xi >= n_d:
                             break
@@ -848,11 +855,16 @@ class U3MidSmallMultiFactorStrategy(BaseQuantStrategy):
                                 x_i = xi
                                 found = True
                                 break
-                    if not found or o_a[ent_i] <= 0 or p_a[x_i] <= 0:
+                    if found and o_a[ent_i] > 0 and p_a[x_i] > 0:
+                        fwd10 = (c_a[ent_i] / o_a[ent_i]) * (tri[x_i - 1] / tri[ent_i]) * (o_a[x_i] / p_a[x_i]) - 1.0
+                    elif o_a[ent_i] > 0:
+                        # Permanently suspended / delisted without reopening within 120d -> honest -55% haircut
+                        fwd10 = -0.55
+                    else:
                         continue
-                    fwd10 = (c_a[ent_i] / o_a[ent_i]) * (tri[x_i - 1] / tri[ent_i]) * (o_a[x_i] / p_a[x_i]) - 1.0
-                    if not np.isfinite(fwd10) or fwd10 < -0.75 or fwd10 > 2.5:
+                    if not np.isfinite(fwd10):
                         continue
+                    fwd10 = float(np.clip(fwd10, -0.95, 2.5))
 
                     tu20 = t_a[ri - 19 : ri + 1]; tu5 = t_a[ri - 4 : ri + 1]
                     tu20_v = tu20[np.isfinite(tu20)]; tu5_v = tu5[np.isfinite(tu5)]
@@ -1499,7 +1511,7 @@ class U3MidSmallMultiFactorStrategy(BaseQuantStrategy):
         df["name"] = df["code"].map(lambda x: name_map.get(str(x), name_map.get(str(x)[:6], str(x))))
         df = attach_pit_fundamentals_to_frame(df, self.var_dir, recent_files_only=2)
 
-        # Track local warehouse completeness honestly
+        # Track local warehouse completeness & freshness honestly
         missing_local_tables: List[str] = []
         if df["pit_roe_ann"].notna().mean() < 0.3:
             missing_local_tables.append("em/lico(财报)")
@@ -1509,6 +1521,13 @@ class U3MidSmallMultiFactorStrategy(BaseQuantStrategy):
             missing_local_tables.append("em/lockup(解禁)")
         if not (self.var_dir / "em" / "exec_hold").exists() or not any((self.var_dir / "em" / "exec_hold").glob("*.parquet")):
             missing_local_tables.append("em/exec_hold(高管减持)")
+        try:
+            fresh_rep = self.hub.get_warehouse_freshness_report(latest_data_date)
+            for st_item in (fresh_rep.get("stale_tables") or []) + (fresh_rep.get("empty_tables") or []):
+                if st_item not in missing_local_tables:
+                    missing_local_tables.append(st_item)
+        except Exception:
+            pass
 
         X_live = _cs_rank_z(df[ALL_45_FEATURES].values)
         models = bundle["models"]
@@ -1521,11 +1540,10 @@ class U3MidSmallMultiFactorStrategy(BaseQuantStrategy):
             comp_score += float(weights.get(mk, 0.0)) * pz
         raw_z = _zscore(comp_score)
 
-        # Apply EMA smoothing (0.60) & buffer state cleanly:
-        # CRITICAL INVARIANT: Intraday overlays read yesterday's settled EMA without overwriting `tranche_state.json`!
+        # Apply daily EMA smoothing (alpha=0.12) guarded so same-day refreshes NEVER re-decay scores
         st = self._load_tranche_state()
         prev_ema: Dict[str, float] = st.get("ema_scores") or {}
-        ema_alpha = 0.60
+        ema_alpha = 0.12
         if prev_ema and st.get("last_signal_date") != latest_data_date and as_of_date is None:
             eff_z = np.array(
                 [ema_alpha * float(raw_z[i]) + (1.0 - ema_alpha) * float(prev_ema.get(str(df["code"].iloc[i]), float(raw_z[i]))) for i in range(len(df))],
@@ -1535,7 +1553,13 @@ class U3MidSmallMultiFactorStrategy(BaseQuantStrategy):
         else:
             eff_z = raw_z
 
-        # ── Layer-1 Hard Minefield Gate (8-Yr Empirically Verified Gate_4 + CSRC) + Layer-2 CNINFO Bidirectional Overlay ──
+        # Active Cross-Index Deletion Shield (#33)
+        try:
+            del_shield_map = self.hub.get_active_index_deletion_shield(latest_data_date)
+        except Exception:
+            del_shield_map = {}
+
+        # ── Layer-1 Hard Minefield Gate (Gate_4 + CSRC + Index Deletion Shield) + Layer-2 CNINFO Bidirectional Overlay ──
         raw_rank_order = np.argsort(eff_z)[::-1]
         hard_blocked_idx: set = set()
         hard_blocked_reasons: Dict[int, List[str]] = {}
@@ -1546,6 +1570,7 @@ class U3MidSmallMultiFactorStrategy(BaseQuantStrategy):
         for raw_pos, i_val in enumerate(raw_rank_order, 1):
             idx = int(i_val)
             r = df.iloc[idx]
+            c6_i = str(r["c6"])
             l_reasons: List[str] = []
             if float(r.get("pit_lockup_30d", 0.0) or 0.0) >= 0.05:
                 l_reasons.append(f"未来30日大额解禁 {float(r['pit_lockup_30d'])*100:.1f}%≥5%")
@@ -1553,30 +1578,50 @@ class U3MidSmallMultiFactorStrategy(BaseQuantStrategy):
                 l_reasons.append("近30日大股东实质减持")
             if float(r.get("pit_exec_sell_30d_wan", 0.0) or 0.0) >= 1000.0:
                 l_reasons.append(f"近30日董监高减持 {float(r['pit_exec_sell_30d_wan']):.0f}万≥1000万")
-            if float(r.get("pit_goodwill_ratio", 0.0) or 0.0) >= 0.35:
-                l_reasons.append(f"高商誉 {float(r['pit_goodwill_ratio'])*100:.1f}%≥35%")
+            gw_v = float(r.get("pit_goodwill_ratio", 0.0) or 0.0)
+            if gw_v >= 9.0:
+                l_reasons.append("净资产为负/资不抵债伴随商誉地雷")
+            elif gw_v >= 0.35:
+                l_reasons.append(f"高商誉 {gw_v*100:.1f}%≥35%")
+            d_sh = del_shield_map.get(c6_i)
+            if d_sh and d_sh.get("hard_veto"):
+                l_reasons.append(f"被动指数剔除抛压({d_sh.get('net_passive_flow_yi', 0):+.1f}亿)")
             if l_reasons:
                 hard_blocked_idx.add(idx)
                 hard_blocked_reasons[idx] = l_reasons
-                if raw_pos <= 80:
+                if raw_pos <= 80 or (c6_i in held_force_codes):
                     hard_blocked_items.append({
-                        "code": str(r["c6"]),
+                        "code": c6_i,
                         "name": str(r["name"]),
                         "raw_rank": raw_pos,
                         "reasons": l_reasons,
                     })
-            elif raw_pos <= 80 and len(top_scan_indices) < 40:
+            elif (raw_pos <= 80 and len(top_scan_indices) < 40) or (c6_i in held_force_codes):
                 top_scan_indices.append(idx)
 
-        # Politely scan up to top-35 non-blocked candidates via CNINFO Vault (single-threaded, anti-403!)
-        scan_codes = [str(df["c6"].iloc[idx]) for idx in top_scan_indices[:35]]
+        # Politely scan ALL active holdings PLUS top-35 non-blocked candidates via CNINFO Vault (single-threaded, anti-403!)
+        held_scan_idxs = [i for i in top_scan_indices if str(df["c6"].iloc[i]) in held_force_codes]
+        top35_scan_idxs = [i for i in top_scan_indices if i not in set(held_scan_idxs)][:35]
+        scan_indices_ordered = held_scan_idxs + top35_scan_idxs
+        scan_codes = [str(df["c6"].iloc[idx]) for idx in scan_indices_ordered]
         cninfo_scans = vault.scan_candidates(
             scan_codes,
             as_of_date=latest_data_date,
             allow_live_fetch=allow_cninfo_live,
-            max_live_fetch=35,
+            max_live_fetch=max(35, len(scan_codes)),
             delay_sec=0.45,
         )
+
+        # Short-term 20% Dividend Tax evaluation for top scan candidates (#15)
+        try:
+            from carbon_quant.scoring.dividend_tax import DividendTaxEvaluator
+
+            px_scan_map = {str(df["c6"].iloc[idx]): float(df["close"].iloc[idx] or 0.0) for idx in top_scan_indices}
+            div_tax_scan = DividendTaxEvaluator(self.hub).evaluate_batch(
+                scan_codes, as_of_date=latest_data_date, hold_calendar_days=14, prices=px_scan_map
+            )
+        except Exception:
+            div_tax_scan = {}
 
         adj_eff_z = eff_z.copy()
         overlay_by_idx: Dict[int, Dict[str, Any]] = {}
@@ -1602,8 +1647,19 @@ class U3MidSmallMultiFactorStrategy(BaseQuantStrategy):
                     "reasons": list(ov["hard_reasons"]),
                 })
             else:
-                # Smoothly refine ranking: verified-clean gets gentle lift, verified-negative drops naturally behind clean peers
-                adj_eff_z[idx] = float(eff_z[idx]) + float(ov["ev_adj_10d_pct"]) * 0.40
+                z_delta = float(ov["ev_adj_10d_pct"]) * 0.40
+                # Soft deletion watch penalty (#33) & 20% short-term dividend tax drag (#15)
+                if c6 in del_shield_map and not del_shield_map[c6].get("hard_veto"):
+                    z_delta -= float(del_shield_map[c6].get("ev_penalty_pct") or 1.5) * 0.35
+                if c6 in div_tax_scan:
+                    z_delta -= float(div_tax_scan[c6].get("tax_drag_pct") or 0.0) * 0.45
+                # Smooth trend-aware run-up overextension penalty (#11): penalize exhaustion, preserve breakouts!
+                r10_v = float(r.get("ret_10d") or 0.0)
+                cloc_v = float(r.get("close_loc_10d") or 0.5)
+                tr_v = float(r.get("turn_ratio_5_20") or 1.0)
+                if r10_v > 0.18 and (cloc_v < 0.55 or tr_v < 0.90 or float(raw_z[idx]) < 0.80):
+                    z_delta -= min(0.65, (r10_v - 0.18) * 2.2)
+                adj_eff_z[idx] = float(eff_z[idx]) + z_delta
 
         # Hard-exclude Layer-1 blocked stocks from candidate selection
         for b_idx in hard_blocked_idx:
@@ -1997,9 +2053,25 @@ class U3MidSmallMultiFactorStrategy(BaseQuantStrategy):
             )
         )
 
+        # Precompute industry counts among held positions for swap-target pre-check (#11 / industry cap)
+        pre_ind_cnt: Dict[str, int] = {}
+        for r_h in eval_rows:
+            pre_ind_cnt[r_h["industry"]] = pre_ind_cnt.get(r_h["industry"], 0) + 1
+        used_cand_codes: set[str] = set()
+
+        def _next_industry_safe_cand(drop_ind: str) -> Optional[Dict[str, Any]]:
+            for cand in unheld_pool:
+                cc = str(cand.get("code") or "")[:6].zfill(6)
+                if cc in used_cand_codes:
+                    continue
+                c_ind = str(cand.get("industry") or "其他")
+                eff_cnt = pre_ind_cnt.get(c_ind, 0) - (1 if c_ind == drop_ind else 0)
+                if eff_cnt < max_per_ind:
+                    return cand
+            return unheld_pool[0] if unheld_pool else None
+
         sell_swaps: List[Dict[str, Any]] = []
         retained_rows: List[Dict[str, Any]] = []
-        cand_ptr = 0
 
         for row in eval_rows:
             held_td = int(row["held_trading_days"])
@@ -2008,7 +2080,7 @@ class U3MidSmallMultiFactorStrategy(BaseQuantStrategy):
             cur_sc = row["current_score_100"]
             cum_ret = float(row["cum_ret_pct"])
             is_missing = bool(row.get("data_unavailable"))
-            ref_cand = unheld_pool[cand_ptr] if cand_ptr < len(unheld_pool) else (unheld_pool[0] if unheld_pool else None)
+            ref_cand = _next_industry_safe_cand(str(row.get("industry") or "其他"))
             ref_z_raw = ref_cand.get("composite_z", ref_cand.get("ema_z", 1.5)) if ref_cand else 0.0
             ref_z = float(ref_z_raw if ref_z_raw is not None else 1.5)
             ref_sc = float(ref_cand.get("score_100", 67.0)) if ref_cand else (cur_sc if cur_sc is not None else 65.0)
@@ -2055,9 +2127,9 @@ class U3MidSmallMultiFactorStrategy(BaseQuantStrategy):
             if row["hard_blocked"]:
                 trigger_code = "HARD_VETO_SWAP"
                 trigger_reason = f"触发排雷硬门禁（{'；'.join(row['hard_reasons'][:2])}），无条件卖出换入干净高分标的"
-            elif cum_ret >= 20.0 and cur_rk > 15:
+            elif (cum_ret >= 20.0 and cur_rk > 30) or (cum_ret >= 35.0 and cur_rk > 18):
                 trigger_code = "TAKE_PROFIT_ROTATE"
-                trigger_reason = f"累计已暴涨 {cum_ret:+.1f}% (≥+20%) 且最新评分跌出前15 (现排{rk_txt})，止盈落袋并立即换入新#1"
+                trigger_reason = f"累计已大涨 {cum_ret:+.1f}% 且多因子趋势强度回落 (现排{rk_txt})，锁定收益并换入更高性价比新#1"
             elif held_td >= 3 and cur_rk > 80:
                 trigger_code = "RANK_DECAY_SWAP"
                 trigger_reason = f"持有满 {held_td} 交易日，最新 O6 排名跌出前80名 (现排{rk_txt})，换弱留强"
@@ -2068,10 +2140,16 @@ class U3MidSmallMultiFactorStrategy(BaseQuantStrategy):
             if trigger_code:
                 row["action"] = "SWAP_SELL"
                 row["status_code"] = trigger_code
-                row["status_badge"] = "🔴 排雷清仓换股" if trigger_code == "HARD_VETO_SWAP" else ("🎯 暴涨止盈换股" if trigger_code == "TAKE_PROFIT_ROTATE" else "🔄 建议调仓换入更优股")
+                row["status_badge"] = "🔴 排雷清仓换股" if trigger_code == "HARD_VETO_SWAP" else ("🎯 趋势衰减止盈" if trigger_code == "TAKE_PROFIT_ROTATE" else "🔄 建议调仓换入更优股")
                 row["advice"] = trigger_reason
                 sell_swaps.append(row)
-                cand_ptr += 1
+                if ref_cand:
+                    rc6 = str(ref_cand.get("code") or "")[:6].zfill(6)
+                    r_ind = str(ref_cand.get("industry") or "其他")
+                    d_ind = str(row.get("industry") or "其他")
+                    used_cand_codes.add(rc6)
+                    pre_ind_cnt[d_ind] = max(0, pre_ind_cnt.get(d_ind, 0) - 1)
+                    pre_ind_cnt[r_ind] = pre_ind_cnt.get(r_ind, 0) + 1
             else:
                 row["action"] = "HOLD"
                 row["status_code"] = "HOLD_STEADY"
@@ -2084,11 +2162,11 @@ class U3MidSmallMultiFactorStrategy(BaseQuantStrategy):
                 sc_txt = f"{float(cur_sc):.1f}分" if cur_sc is not None else "暂缺"
                 if held_td < 3:
                     row["advice"] = (
-                        f"刚买第 {held_td} 天（防频繁换手磨成本，满3天再做常规换弱；遇排雷或暴涨≥20%次日即卖）"
+                        f"刚买第 {held_td} 天（防频繁换手磨成本，满3天再做常规换弱；遇排雷或高位衰减即换仓）"
                         f" · 当前真实排 {rk_txt} / {sc_txt}{liq_note}"
                     )
                 else:
-                    row["advice"] = f"当前排 {rk_txt}（稳居前80强，换股差价不值来回税费），继续拿稳{liq_note}"
+                    row["advice"] = f"当前排 {rk_txt}（稳居前80强且趋势未衰，拿稳享趋势溢价）{liq_note}"
                 retained_rows.append(row)
 
         # Pick exact replacement BUY candidates respecting single-industry cap <= max_per_ind!

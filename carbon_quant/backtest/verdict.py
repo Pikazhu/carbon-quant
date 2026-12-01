@@ -44,10 +44,10 @@ class BacktestVerdictGenerator:
                 "threshold": ">= -10.0%",
             },
             {
-                "gate": "多重检验惩罚夏普置信度 (DSR) >= 0.55",
-                "passed": float(metrics.get("deflated_sharpe_prob", 0.0)) >= 0.55,
+                "gate": "多重检验惩罚夏普置信度 (DSR) >= 0.65",
+                "passed": float(metrics.get("deflated_sharpe_prob", 0.0)) >= 0.65,
                 "actual": f"{metrics.get('deflated_sharpe_prob', 0.0):.2f}",
-                "threshold": ">= 0.55",
+                "threshold": ">= 0.65",
             },
         ]
 
