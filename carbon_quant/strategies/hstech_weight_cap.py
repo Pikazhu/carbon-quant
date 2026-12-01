@@ -282,7 +282,7 @@ def get_hk_etf_redemption_and_drift_status(
         "redemption_ev_drag_pct": ev_drag_pct,
         "style_drift_note": drift_summary,
         "pure_internet_contrast_note": (
-            f"纯港股互联网替代参考：中证港股通互联网 (931637，单票上限15%) 对小米/美团无8%强制压仓减配，近5日ETF净流 {inet_5d_yi:+.2f}亿；"
+            f"纯港股互联网替代参考：中证港股通互联网 (931637，单票上限15%) 对头部权重股无8%强制压仓减配，近5日ETF净流 {inet_5d_yi:+.2f}亿；"
             f"国证港股通科技 (931573，单票上限10%，约40.7亿ETF) 将于12月第2个周五收盘小幅回补砍仓。"
         ),
     }

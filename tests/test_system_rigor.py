@@ -2486,13 +2486,14 @@ class TestCarbonQuantRigor(unittest.TestCase):
         self.assertIn("v2HkDriftBox", v2_html)
         self.assertIn("v2InstParamStudyBody", v2_html)
         self.assertIn("style_drift_and_etf_flow", v2_js)
-        self.assertIn("holder_advice", v2_js)
         self.assertIn("loadV2HkConnectRadar", v2_js)
         self.assertLess(v2_html.index('data-tab="tab-home"'), v2_html.index('data-tab="tab-index-rebal"'))
         self.assertLess(v2_html.index('data-tab="tab-index-rebal"'), v2_html.index('data-tab="tab-u3-o6"'))
         self.assertLess(v2_html.index('data-tab="tab-u3-o6"'), v2_html.index('data-tab="tab-ops"'))
         self.assertIn("style_drift_and_etf_flow", body)
         self.assertIn("institutional_param_study", body)
+        if body["institutional_param_study"].get("available"):
+            self.assertEqual(len(body["institutional_param_study"]["rows"]), 5)
 
     def test_tencent_hk_quote_string_field_meritocratic_hk_csi_routing_and_drift_advice(self) -> None:
         from datetime import datetime, timedelta, timezone

@@ -14,10 +14,7 @@ from carbon_quant.llm import get_llm_driver
 from carbon_quant.monitor import get_index_weight_monitor, get_portfolio_order_engine
 from carbon_quant.scoring import get_composer
 from carbon_quant.strategies import CSIRebalanceStrategy, HSTECHWeightCapStrategy, get_u3_midsmall_strategy
-from carbon_quant.strategies.hstech_weight_cap import (
-    build_holder_trim_advice,
-    get_hk_etf_redemption_and_drift_status,
-)
+from carbon_quant.strategies.hstech_weight_cap import get_hk_etf_redemption_and_drift_status
 from carbon_quant.universes import get_index_registry
 
 LIVE_SESSIONS = frozenset({"TRADING_AM", "LUNCH_BREAK", "TRADING_PM"})
@@ -599,7 +596,7 @@ def _load_curated_param_study(hub: Any) -> Dict[str, Any]:
                     "adopted": True,
                 }
             )
-        e2 = raw.get("exp2_stage1_o6_reserve") or []
+        e2 = raw.get("exp2_stage1_30pct_reserve_o6_vs_idle") or []
         e2_10 = next((x for x in e2 if int(x.get("entry_offset_days") or 0) == 10), (e2[0] if e2 else None))
         if e2_10:
             rows.append(
@@ -612,47 +609,48 @@ def _load_curated_param_study(hub: Any) -> Dict[str, Any]:
                     "adopted": True,
                 }
             )
-        e3 = raw.get("exp3_csi300_twowave") or []
-        if e3:
-            best3 = max(e3, key=lambda x: float(x.get("nva_vs_o6_pct") or -99))
-            tw3 = next((x for x in e3 if "2Wave" in str(x.get("label") or "")), None)
+        e3 = raw.get("exp3_csi300_post_ann_twowave") or {}
+        if isinstance(e3, dict) and e3:
+            best3_lbl, best3 = max(e3.items(), key=lambda kv: float(kv[1].get("nva_o6_pct") or -99))
+            tw3 = e3.get("2Wave_TP8%_Rebuy3%->E-0") or {}
             rows.append(
                 {
                     "exp_id": "EXP3",
                     "title": "沪深300官宣后直持 vs 两段止盈低吸 (17期)",
-                    "best_variant": str(best3.get("label") or "Hold_Ann+1_open->E-1"),
-                    "metric_summary": f"直持净赚 +{best3.get('mean_excess_pct', 0):.2f}% (NVA {best3.get('nva_vs_o6_pct', 0):+.2f}%)"
-                    + (f" vs 两段 +{tw3.get('mean_excess_pct', 0):.2f}%" if tw3 else ""),
+                    "best_variant": str(best3_lbl),
+                    "metric_summary": f"直持净赚 +{best3.get('net_pct', 0):.2f}% (NVA {best3.get('nva_o6_pct', 0):+.2f}%)"
+                    + (f" vs 两段 +{tw3.get('net_pct', 0):.2f}%" if tw3 else ""),
                     "vs_baseline": "证伪早盘+6%/+8%急于止盈：沪深300大票被动买盘平滑，坚持直持至 E-2~E-0",
                     "adopted": True,
                 }
             )
-        e4 = raw.get("exp4_csi1000_pure_adds") or []
-        if e4:
-            best4 = next((x for x in e4 if str(x.get("label")) == "E-3->E-0"), max(e4, key=lambda x: float(x.get("nva_vs_o6_pct") or -99)))
+        e4 = raw.get("exp4_csi1000_window_grid") or {}
+        if isinstance(e4, dict) and e4:
+            best4_lbl = "E-3->E-0" if "E-3->E-0" in e4 else max(e4.keys(), key=lambda k: float(e4[k].get("nva_o6_pct") or -99))
+            best4 = e4[best4_lbl]
             rows.append(
                 {
                     "exp_id": "EXP4",
                     "title": "中证1000纯新进买点甜区实证 (17期)",
-                    "best_variant": str(best4.get("label") or "E-3->E-0"),
-                    "metric_summary": f"仅占资 {best4.get('occ_days', 0):.1f}日赚 +{best4.get('mean_excess_pct', 0):.2f}% (NVA {best4.get('nva_vs_o6_pct', 0):+.2f}% · 胜率 {best4.get('win_rate_pct', 0):.1f}% · t={best4.get('t_stat', 0):+.2f})",
+                    "best_variant": best4_lbl,
+                    "metric_summary": f"仅占资 {best4.get('occ_days', 0):.1f}日赚 +{best4.get('net_pct', 0):.2f}% (NVA {best4.get('nva_o6_pct', 0):+.2f}% · 胜率 {best4.get('win_rate_pct', 0):.1f}% · t={best4.get('t_stat', 0):+.2f})",
                     "vs_baseline": "Ann+1→Ann+3仅+0.00%(败)，核心超额集中在最后 E-3→E-0 黄金3日窗",
                     "adopted": True,
                 }
             )
-        e5 = raw.get("exp5_star50_chinext_adds") or {}
-        s50 = e5.get("000688") or []
-        cnx = e5.get("399006") or []
-        if s50 or cnx:
-            s_best = next((x for x in s50 if "E-2" in str(x.get("label")) and "Ann+1" in str(x.get("label"))), (s50[0] if s50 else {}))
-            s_bad = next((x for x in s50 if str(x.get("label")) == "E-3->E-0"), {})
-            c_best = next((x for x in cnx if "2Wave" in str(x.get("label"))), (cnx[0] if cnx else {}))
+        e5 = raw.get("exp5_star50_chinext_official_grid") or {}
+        s50 = e5.get("000688") or {}
+        cnx = e5.get("399006") or {}
+        if isinstance(s50, dict) and isinstance(cnx, dict) and (s50 or cnx):
+            s_best = s50.get("Ann+1_open->E-2") or next(iter(s50.values()), {})
+            s_bad = s50.get("E-3->E-0") or {}
+            c_best = cnx.get("2Wave_TP6%_Rebuy3%->E-0") or next(iter(cnx.values()), {})
             rows.append(
                 {
                     "exp_id": "EXP5",
                     "title": "科创50(23期) vs 创业板指(16期) 差异化收割",
                     "best_variant": "科创50提前E-2~E-1兑现 · 创业板指两波段(+6%/-3%)",
-                    "metric_summary": f"科创50 Ann+1→E-2 {s_best.get('mean_excess_pct', 0):+.2f}% (E-3→E-0反亏 {s_bad.get('mean_excess_pct', 0):+.2f}%)；创业板指两波段 +{c_best.get('mean_excess_pct', 0):.2f}% (WR {c_best.get('win_rate_pct', 0):.1f}%, t={c_best.get('t_stat', 0):+.2f})",
+                    "metric_summary": f"科创50 Ann+1→E-2 {s_best.get('net_pct', 0):+.2f}% (E-3→E-0反亏 {s_bad.get('net_pct', 0):+.2f}%)；创业板指两波段 +{c_best.get('net_pct', 0):.2f}% (WR {c_best.get('win_rate_pct', 0):.1f}%, t={c_best.get('t_stat', 0):+.2f})",
                     "vs_baseline": "已分指数写入硬规则：科创50最后3日禁追并提前E-2退出，创业板指开启+6%/-3%波段",
                     "adopted": True,
                 }
@@ -811,14 +809,11 @@ def build_hk_connect_radar_snapshot(
         avoid_trims = []
         for idx_item in (radar.get("indices") or []):
             for b in ((idx_item.get("diagnostics") or {}).get("cap_breaches") or [])[:4]:
-                item_b = {
+                avoid_trims.append({
                     "index_name": idx_item.get("name"),
                     "index_code": idx_item.get("index_code"),
                     **b,
-                }
-                if str(item_b.get("index_code") or "") == "HSTECH":
-                    item_b = build_holder_trim_advice(item_b, as_of_date=action_iso, hub=hub, e0_date=hs_e0)
-                avoid_trims.append(item_b)
+                })
 
         # Load curated empirical comparison rows
         empirical_rows = []

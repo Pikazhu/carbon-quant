@@ -1252,13 +1252,9 @@ async function loadV2HkConnectRadar(forceRefresh = false) {
     if (avoidBox) {
       avoidBox.innerHTML = trims.length
         ? `<div class="exit-strip status-watch" style="margin-top:0;">
-            <div class="exit-head"><span class="exit-title">港股通权重越界压仓 / 剔除持仓应对指引 (E-0 前被动抛压区)</span></div>
-            <div style="margin-top:6px;display:flex;flex-direction:column;gap:6px;">
-              ${trims.slice(0, 6).map(t => `<div class="cell-sub" style="color:var(--ink-primary);line-height:1.45;">
-                <strong>${_esc(t.code)} ${_esc(t.name)}</strong> (${_esc(t.index_name)} ${t.current_weight_pct}%→${t.cap_pct ?? t.target_cap_pct ?? 8}%, 估卖 ${Math.abs(Number(t.est_passive_flow_yi || 0)).toFixed(0)}亿)
-                ${t.action_badge ? `<span class="status-cell warn" style="margin-left:6px;">${_esc(t.action_badge)}</span>` : ''}
-                ${t.holder_advice ? `<div class="cell-sub" style="margin-top:2px;">${_esc(t.holder_advice)}</div>` : ''}
-              </div>`).join('')}
+            <div class="exit-head"><span class="exit-title">港股通权重越界压仓 / 剔除规避名单 (E-0 前实证跑输 -1.58%)</span></div>
+            <div class="cell-sub" style="margin-top:4px;color:var(--ink-primary);">
+              ${trims.slice(0, 6).map(t => `<strong>${_esc(t.code)} ${_esc(t.name)}</strong> (${_esc(t.index_name)} ${t.current_weight_pct}%→${t.cap_pct ?? t.target_cap_pct ?? 8}%, 估卖${Math.abs(Number(t.est_passive_flow_yi || 0)).toFixed(0)}亿)`).join(' · ')}
             </div>
           </div>`
         : '';
