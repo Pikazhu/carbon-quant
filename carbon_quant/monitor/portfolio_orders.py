@@ -545,7 +545,7 @@ def _unified_score_from_ev(
     strategy_scientific_score: float = 82.0,
 ) -> float:
     """Global unified score formula strictly matching `carbon_quant/scoring/composer.py`."""
-    hold_d = max(1.0, float(expected_holding_trading_days))
+    hold_d = max(10.0, float(expected_holding_trading_days))
     ev_15d_equiv = float(expected_excess_pct) * (15.0 / hold_d)
     cred_factor = 0.45 + 0.55 * max(0.0, min(1.0, float(strategy_scientific_score) / 100.0))
     return round(max(12.0, min(98.0, 54.0 + ev_15d_equiv * 8.2 * cred_factor)), 1)
@@ -798,7 +798,7 @@ class PortfolioOrderEngine:
     def _estimate_fee_bps(action: str, market: str, code: str) -> float:
         is_etf = market == "A_SHARE" and str(code).startswith(("51", "56", "58", "15"))
         if market == "HK_CONNECT":
-            return 14.0  # HK stamp duty + levy + comm + light slippage per side (~28bp RT)
+            return 45.0  # Realistic HK Connect per-side friction: ~11.3bp stamp/levy/HKSCC + 18.7bp CSDC FX spread + 15bp comm/slip (~90bp RT)
         if is_etf:
             return 3.0   # Zero stamp duty, 1bp comm + 2bp slippage
         # A-share individual equity: 1bp comm + 4bp slip buy; + 5bp stamp duty on sell

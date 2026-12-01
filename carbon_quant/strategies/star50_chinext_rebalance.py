@@ -78,7 +78,7 @@ class STAR50ChiNextRebalanceStrategy(BaseQuantStrategy):
         pool["ipo_str"] = pool["ipo_date"].astype(str).str.slice(0, 10)
         pool["out_str"] = pool["out_date"].astype(str).str.slice(0, 10)
         pool = pool[(pool["ipo_str"] <= cutoff) & ((pool["out_str"] == "") | (pool["out_str"] == "NaT") | (pool["out_str"] > cutoff))].copy()
-        cur_members = self.hub.get_var_index_members_pit(index_code, cutoff)
+        cur_members = self.hub.get_var_index_members_pit(index_code, cutoff) or self.hub.get_index_members_pit(index_code, cutoff)
         if not cur_members:
             try:
                 wdf = self.hub.get_index_weights_current(index_code, allow_network=False)
@@ -86,6 +86,25 @@ class STAR50ChiNextRebalanceStrategy(BaseQuantStrategy):
                     cur_members = {str(c)[:6].zfill(6) for c in wdf["code"]}
             except Exception:
                 cur_members = set()
+        if not cur_members:
+            ml_mem_fp = self.hub.data_dir / "ml_cache" / "index_members.parquet"
+            if ml_mem_fp.exists():
+                try:
+                    mdf = pd.read_parquet(ml_mem_fp)
+                    idx_col = next((c for c in mdf.columns if "index" in c.lower()), mdf.columns[0])
+                    code_col = next((c for c in mdf.columns if c.lower() in ("code", "con_code", "stock_code", "ticker")), None)
+                    if code_col:
+                        sub_m = mdf[mdf[idx_col].astype(str).str.contains(index_code, na=False)]
+                        if "in_date" in sub_m.columns:
+                            sub_m = sub_m[sub_m["in_date"].astype(str).str.slice(0, 10) <= cutoff]
+                        if "out_date" in sub_m.columns:
+                            od = sub_m["out_date"].astype(str).str.slice(0, 10)
+                            sub_m = sub_m[(od == "") | (od == "NaT") | (od > cutoff)]
+                        cur_members = {str(c)[:6].zfill(6) for c in sub_m[code_col]}
+                except Exception:
+                    pass
+        if len(cur_members) < 20:
+            return []
 
         # Estimate review-window ADV20 & market cap using local daily bars + PIT shares
         codes = pool["code6"].tolist()
@@ -203,6 +222,8 @@ class STAR50ChiNextRebalanceStrategy(BaseQuantStrategy):
             off_evs = self.hub.get_official_rebalance_events(cyc_id)
             off_adds = [e for e in off_evs if e.get("index_code") == idx_code and e.get("action") == "add"]
             is_official = bool(off_adds) and cutoff >= ann_d
+            if cutoff >= ann_d and not is_official:
+                continue
 
             cross_by_code: Dict[str, Any] = {}
             if is_official:
@@ -301,7 +322,7 @@ class STAR50ChiNextRebalanceStrategy(BaseQuantStrategy):
                     # Remaining time decay after official announcement
                     exp_ret = round(exp_ret * min(1.0, max(0.45, hold_d / 10.0)), 2)
 
-                ev_15d = exp_ret * (15.0 / max(4.0, float(hold_d)))
+                ev_15d = exp_ret
                 cred = 0.45 + 0.55 * (sci_sc / 100.0)
                 q_score = round(float(np.clip(54.0 + ev_15d * 8.2 * cred, 12.0, 96.0)), 2)
                 cap_ann = round(((1.0 + max(-0.25, exp_ret / 100.0)) ** (252.0 / max(hold_d, 4)) - 1.0) * 100.0, 2)

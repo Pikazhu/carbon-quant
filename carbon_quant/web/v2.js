@@ -48,8 +48,8 @@ const STATUS_CN = {
 };
 
 const HARVEST_MODE_CN = {
-  E2_E1_FRONT_HARVEST: '提前收割窗 (E-2 ~ E-1 抢跑兑现)',
-  E0_CLOSING_AUCTION_SNIPE: '尾盘狙击窗 (E-0 14:57 接被动买盘)',
+  E2_E1_FRONT_HARVEST: '到期策略：E-2~E-1 提前逢高兑现',
+  E0_CLOSING_AUCTION_SNIPE: '到期策略：E-0 14:57 尾盘竞价交割',
 };
 
 function mapEventCn(ev) {

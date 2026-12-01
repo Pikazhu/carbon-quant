@@ -2038,12 +2038,14 @@ class TestCarbonQuantRigor(unittest.TestCase):
                 factor_scores={"alpha": 1.0}, rationale="test", extra={},
             )
 
+        sig_csi_hi = _mk_sig("001399", "csi_index_rebalance", "000300", 3.78, 5)
+        sig_csi_lo = _mk_sig("601168", "csi_index_rebalance", "000300", 2.61, 5)
         sig_star = _mk_sig("300001", "star50_chinext_rebal", "399006", 3.61, 15)
         sig_o6 = _mk_sig("000001", "u3_midsmall_multifactor", "000852", 1.00, 10)
         sig_cal20 = _mk_sig("510300", "calendar_beta_etf", "000300", 1.35, 20)
         sig_cal25 = _mk_sig("510500", "calendar_beta_etf", "000905", 1.35, 25)
-        fake_risk = {c: {"regime": "general", "total_penalty": 0.0, "penalties": [], "fund_crowding": None} for c in ("300001", "000001", "510300", "510500")}
-        with patch.object(comp.rebalance_strat, "generate_cycle_signals", return_value=[]), \
+        fake_risk = {c: {"regime": "general", "total_penalty": 0.0, "penalties": [], "fund_crowding": None} for c in ("001399", "601168", "300001", "000001", "510300", "510500")}
+        with patch.object(comp.rebalance_strat, "generate_cycle_signals", return_value=[sig_csi_hi, sig_csi_lo]), \
              patch.object(comp.weight_strat, "generate_signals", return_value=[]), \
              patch.object(comp.star50_strat, "generate_signals", return_value=[sig_star]), \
              patch.object(comp.csi1000_strat, "generate_signals", return_value=[]), \
@@ -2059,6 +2061,14 @@ class TestCarbonQuantRigor(unittest.TestCase):
              patch.object(comp.hub, "get_live_quotes", return_value={}):
             out = comp.build_recommendations(enable_companion_strategies=True, top_k=10)
         by_c = {r["code"]: r for r in out["recommendations"]}
+        # Guard against countdown hold_days=5 inflating event payoff into 98.0 ceiling
+        score_378 = float(by_c["001399"]["final_score"])
+        score_261 = float(by_c["601168"]["final_score"])
+        self.assertGreaterEqual(score_378, 78.0)
+        self.assertLessEqual(score_378, 86.0)
+        self.assertGreaterEqual(score_261, 70.0)
+        self.assertLessEqual(score_261, 77.0)
+        self.assertGreaterEqual(score_378 - score_261, 5.0)
         self.assertGreater(by_c["300001"]["final_score"], by_c["000001"]["final_score"])
         self.assertGreater(by_c["000001"]["final_score"], by_c["510300"]["final_score"])
         # Smooth continuous 15/hold_days scaling (no discrete jump at >20d)

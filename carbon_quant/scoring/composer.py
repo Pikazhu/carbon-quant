@@ -871,8 +871,19 @@ class MultiStrategyComposer:
                 )
 
             # ── Strictly Monotonic Unified 15d Equivalent Score (AGENTS.md Sec 2.1, no >20d kink) ──
+            EVENT_WINDOW_STRATEGIES = {
+                "csi_index_rebalance",
+                "csi1000_rebalance_flow",
+                "star50_chinext_rebal",
+                "index_weight_adjust",
+                "hstech_weight_cap",
+                "pv_rebalance_ml",
+            }
             sp_days = primary.sell_plan.expected_holding_days if primary.sell_plan else 0
-            hold_days = max(5.0, float(sp_days or prim_meta.get("empirical_hold_days", 15.0)))
+            if primary.strategy_id in EVENT_WINDOW_STRATEGIES:
+                hold_days = 15.0
+            else:
+                hold_days = max(10.0, float(prim_meta.get("empirical_hold_days") or sp_days or 15.0))
             ev_15d_equiv = round(total_ev_pct * (15.0 / hold_days), 3)
             cred_factor = 0.45 + 0.55 * min(1.0, max(0.0, prim_sci / 100.0))
             ev_core_score = 54.0 + ev_15d_equiv * 8.2 * cred_factor
