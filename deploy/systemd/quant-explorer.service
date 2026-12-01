@@ -1,0 +1,29 @@
+[Unit]
+Description=CarbonQuant Parallel Multi-Strategy Compute Explorer & Daily Data Sync Worker
+After=network-online.target quant-api.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=richard
+Group=richard
+WorkingDirectory=/srv/quant/app
+Environment=PYTHONPATH=/srv/quant/app
+Environment=PYTHONUNBUFFERED=1
+Environment=OMP_NUM_THREADS=1
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=MKL_NUM_THREADS=1
+Environment=NUMEXPR_NUM_THREADS=1
+ExecStart=/srv/quant/.venv/bin/python /srv/quant/app/scripts/run_explorer_worker.py
+Restart=always
+RestartSec=10
+Nice=10
+CPUWeight=100
+CPUQuota=320%
+MemoryHigh=9G
+MemoryMax=11G
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

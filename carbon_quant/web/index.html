@@ -1,0 +1,870 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CarbonQuant — A股智能量化决策工作台</title>
+  <link rel="stylesheet" href="/static/styles.css?v=20261130v4" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">CQ</div>
+      <div>
+        <h1>CarbonQuant 智能选股与调仓决策助手</h1>
+        <div class="brand-sub">自动盯盘算分 · 收盘自动记账 · 照单操作即可</div>
+      </div>
+    </div>
+    <div class="status-pills">
+      <span class="pill accent" id="pillCycle">加载行情窗口...</span>
+    </div>
+  </header>
+
+  <nav class="nav-tabs">
+    <button class="tab-btn active" data-tab="tab-home">🎯 今日最优操作主页</button>
+    <button class="tab-btn" data-tab="tab-index-rebal">📊 指数调整策略</button>
+    <button class="tab-btn" data-tab="tab-u3-o6">🚀 全天候中小盘多因子 (O6)</button>
+    <button class="tab-btn" data-tab="tab-monitor">🚨 实时持仓监控</button>
+    <button class="tab-btn" data-tab="tab-explorer">🧠 算力探索引擎</button>
+    <button class="tab-btn" data-tab="tab-llm">🤖 LLM工作台</button>
+    <button class="tab-btn" data-tab="tab-data">🗄️ 本地数据仓</button>
+  </nav>
+
+  <main class="container">
+    <!-- TAB 1: HOME — TODAY'S OPTIMAL ACTION + LIVE PERFORMANCE CURVE ONLY -->
+    <section id="tab-home" class="tab-pane active">
+      <div class="card" id="orderSheetHeroCard" style="border-left:5px solid #34d399;margin-bottom:14px;">
+        <div class="card-title">🎯 今日操作建议与自动跟单指令</div>
+        <div class="kpi-sub">⚡ 正在加载最新操作建议...</div>
+      </div>
+
+      <div class="kpi-grid" id="apPerfKpis"></div>
+      <div id="apLocksBox" style="display:none;margin-bottom:14px;"></div>
+
+      <div class="card" style="border-left:4px solid #38bdf8;margin-bottom:14px;">
+        <div class="card-header">
+          <div>
+            <div class="card-title">📈 图1 · 整体策略累计收益</div>
+            <div class="kpi-sub" id="apNavSub">黄金窗做指数调仓，空窗期做中小盘 O6（自动扣费记账）</div>
+          </div>
+          <div class="controls-row">
+            <button class="btn secondary sm" onclick="loadAutopilotPerformance(true)">🔄 刷新三图收益</button>
+          </div>
+        </div>
+        <div id="apNavLegend" class="nav-legend-bar" aria-label="收益曲线图例"></div>
+        <div class="nav-chart-wrap">
+          <canvas id="autopilotNavCanvas" style="width:100%;height:320px;display:block;"></canvas>
+          <div id="apNavTooltip" class="nav-chart-tooltip" style="display:none;"></div>
+        </div>
+      </div>
+
+      <div class="two-col" style="margin-bottom:14px;">
+        <div class="card" style="border-left:4px solid #f59e0b;margin-bottom:0;">
+          <div class="card-header" style="margin-bottom:8px;">
+            <div>
+              <div class="card-title">📊 图2 · 指数调整独立收益</div>
+              <div class="kpi-sub" id="idxTrackNavSub">仅参与指数调仓窗口，空窗期持币</div>
+            </div>
+            <button class="btn secondary sm" onclick="switchTab('tab-index-rebal')">详情 →</button>
+          </div>
+          <div id="idxTrackMiniKpis" class="track-mini-kpis"></div>
+          <div id="idxTrackNavLegend" class="nav-legend-bar" aria-label="指数调整策略图例"></div>
+          <div class="nav-chart-wrap compact">
+            <canvas id="indexRebalNavCanvas" style="width:100%;height:265px;display:block;"></canvas>
+            <div id="idxTrackNavTooltip" class="nav-chart-tooltip" style="display:none;"></div>
+          </div>
+        </div>
+
+        <div class="card" style="border-left:4px solid #34d399;margin-bottom:0;">
+          <div class="card-header" style="margin-bottom:8px;">
+            <div>
+              <div class="card-title">🚀 图3 · 全天候中小盘(O6)独立收益</div>
+              <div class="kpi-sub" id="u3TrackNavSub">一直跟买中小盘 Top-5（主对比中证1000，同屏对比沪深300/上证）</div>
+            </div>
+            <button class="btn secondary sm" onclick="switchTab('tab-u3-o6')">换仓体检 →</button>
+          </div>
+          <div id="u3TrackMiniKpis" class="track-mini-kpis"></div>
+          <div id="u3TrackNavLegend" class="nav-legend-bar" aria-label="全天候策略图例"></div>
+          <div class="nav-chart-wrap compact">
+            <canvas id="u3AllWeatherNavCanvas" style="width:100%;height:265px;display:block;"></canvas>
+            <div id="u3TrackNavTooltip" class="nav-chart-tooltip" style="display:none;"></div>
+          </div>
+        </div>
+      </div>
+
+      <details style="margin-bottom:14px;">
+        <summary style="cursor:pointer;padding:10px 14px;background:rgba(15,23,42,0.65);border:1px solid #24324b;border-radius:10px;font-size:13px;color:#94a3b8;user-select:none;">
+          📦 展开查看：三套账户当前持仓 &amp; 成交流水账本（默认收起，保持主页极简）
+        </summary>
+        <div class="track-tab-bar" id="apLedgerTrackBar" style="margin-top:10px;">
+          <button type="button" class="track-tab-btn active" data-track="combined" onclick="selectLedgerTrack('combined')">📈 整体量化主账户</button>
+          <button type="button" class="track-tab-btn" data-track="index_rebalance" onclick="selectLedgerTrack('index_rebalance')">📊 指数调整独立账户</button>
+          <button type="button" class="track-tab-btn" data-track="u3_all_weather" onclick="selectLedgerTrack('u3_all_weather')">🚀 全天候O6一直跟买账户</button>
+        </div>
+        <div class="card" style="margin-top:6px;">
+          <div class="card-header">
+            <div class="card-title" id="apHoldingsTitle">📦 系统自动跟踪当前持仓（整体量化主账户）</div>
+            <span class="kpi-sub" id="apHoldingsCount">加载中...</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>代码 / 名称</th>
+                  <th>市场</th>
+                  <th>持仓权重</th>
+                  <th>买入日 / 成本价</th>
+                  <th>最新价 / 今日涨跌</th>
+                  <th>累计浮盈% (组合贡献)</th>
+                  <th>计划退出日 / 剩余交易日</th>
+                  <th>策略来源</th>
+                </tr>
+              </thead>
+              <tbody id="apHoldingsBody">
+                <tr><td colspan="8">正在加载自动跟单持仓...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">🧾 全自动成交流水账本（可审计前向记录）</div>
+            <span class="kpi-sub">每笔成交自动扣除预估手续费/印花税/滑点，港股通卖出自动记录 T+2 A股解锁日</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>成交日</th>
+                  <th>方向</th>
+                  <th>代码 / 名称</th>
+                  <th>市场</th>
+                  <th>成交仓位</th>
+                  <th>成交价</th>
+                  <th>预估费率</th>
+                  <th>已实现盈亏(扣双边费)</th>
+                  <th>港股通A股解锁日</th>
+                  <th>指令理由</th>
+                </tr>
+              </thead>
+              <tbody id="apTradesBody">
+                <tr><td colspan="10">正在加载自动成交流水...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <!-- TAB 2: INDEX REBALANCE & WEIGHT ADJUSTMENT STRATEGY -->
+    <section id="tab-index-rebal" class="tab-pane">
+      <div class="kpi-grid" id="overviewKpis"></div>
+
+      <div class="card" style="border-left:4px solid #f59e0b;margin-bottom:14px;">
+        <div class="card-header" style="margin-bottom:8px;">
+          <div>
+            <div class="card-title">📊 指数调整策略独立模拟收益率曲线 vs 沪深300 &amp; 上证指数</div>
+            <div class="kpi-sub" id="idxTabNavSub">仅在指数调仓/权重新进窗口建仓，非调仓空窗期100%持币，实盘开盘成交扣费记账...</div>
+          </div>
+          <div class="controls-row">
+            <button class="btn secondary sm" onclick="loadAutopilotPerformance(true)">🔄 刷新收益曲线</button>
+          </div>
+        </div>
+        <div id="idxTabMiniKpis" class="track-mini-kpis"></div>
+        <div id="idxTabNavLegend" class="nav-legend-bar" aria-label="指数调整策略独立曲线图例"></div>
+        <div class="nav-chart-wrap compact">
+          <canvas id="idxTabNavCanvas" style="width:100%;height:265px;display:block;"></canvas>
+          <div id="idxTabNavTooltip" class="nav-chart-tooltip" style="display:none;"></div>
+        </div>
+      </div>
+
+      <details style="margin-bottom:14px;">
+        <summary style="cursor:pointer;padding:10px 14px;background:rgba(15,23,42,0.65);border:1px solid #24324b;border-radius:10px;font-size:13px;color:#94a3b8;user-select:none;">
+          📋 展开查看：调仓四阶段时间轴、详细规则说明与跨指数临近提醒
+        </summary>
+        <div class="card" id="dailyPlaybookCard" style="border-left:4px solid #38bdf8;margin-top:8px;margin-bottom:0;">
+          <div class="card-title">📅 阶段规则详情</div>
+          <div class="kpi-sub">加载中...</div>
+        </div>
+      </details>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">指数调仓与多策略综合评分榜</div>
+            <div class="kpi-sub" id="activeWeightsBanner" style="display:none;">当前激活权重加载中...</div>
+            <div class="kpi-sub" id="recCacheBanner" style="color:#38bdf8;margin-top:2px;">⚡ 后台缓存直读就绪...</div>
+          </div>
+          <details class="adv-controls-fold">
+            <summary>⚙️ 进阶筛选与模型参数（默认已选最优方案）</summary>
+            <div class="controls-row" style="margin-top:8px;">
+              <select id="selMode">
+                <option value="active_champion">🏆 激活冠军权重 (Champion)</option>
+                <option value="non_consensus_roce">⚡ 非共识·高资金占用年化优先 (ROCE)</option>
+                <option value="balanced">⚖️ 均衡多因子模式</option>
+                <option value="high_precision_consensus">🎯 高命中率·头部共识模式</option>
+              </select>
+              <select id="selIndices">
+                <option value="000300,000905">沪深300 + 中证500</option>
+                <option value="000300">仅沪深300 (含500上调)</option>
+                <option value="000905">仅中证500 (新纳入弹性)</option>
+              </select>
+              <label style="font-size:12px;color:#94a3b8;">
+                <input type="checkbox" id="chkCompanion" checked /> 融合全策略评分池 (10大策略)
+              </label>
+              <select id="selLlmOverlay">
+                <option value="0">LLM实时语义叠加: 按需点选</option>
+                <option value="3">Top 3 自动叠加LLM排雷</option>
+                <option value="5">Top 5 自动叠加LLM排雷</option>
+              </select>
+              <button class="btn" onclick="loadRecommendations(false)">⚡ 读取缓存</button>
+              <button class="btn secondary" onclick="loadRecommendations(true)">🔄 强制实时重算</button>
+            </div>
+          </details>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>代码/名称</th>
+                <th>指数/事件类型</th>
+                <th>共识分层</th>
+                <th>综合排名 / 个股总分</th>
+                <th id="thIdxProb">纳入概率</th>
+                <th>净被动买盘(亿)</th>
+                <th>冲击天数(Flow/ADV)</th>
+                <th>期望超额 / 90%概率区间 (入选 vs 落选)</th>
+                <th>建议买窗 &amp; 预期波动卖点窗口</th>
+                <th>多策略 / 公募集中度 / 风控</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="signalsTableBody">
+              <tr><td colspan="11">正在计算最新调仓与多因子信号...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card" id="officialCrossIndexFlowCard" style="border-left:4px solid #34d399;">
+        <div class="card-header">
+          <div>
+            <div class="card-title">🌐 官方调样 10 大指数跨指数被动资金冲击榜（沪深300 / 中证500 / 中证1000 / 中证A500 / A100 / A50 / 上证50 / 科创50 / 上证180 / 上证380）</div>
+            <div class="kpi-sub" id="officialCrossFlowBanner">同步中证/上交所官方定期调整名单，净合并计算 10 大宽基指数同时新进买盘与剔除卖盘的真实被动资金冲击天数...</div>
+          </div>
+          <div class="controls-row">
+            <select id="selOfficialFlowFilter" onchange="renderOfficialCrossFlowTables()">
+              <option value="ALL">全部 10 大指数</option>
+              <option value="OVERLAP">仅看多指数共振 (≥2个指数同时调仓)</option>
+              <option value="000300">仅看 沪深300 (000300)</option>
+              <option value="000688">仅看 科创50 (000688)</option>
+              <option value="000016">仅看 上证50 (000016)</option>
+              <option value="000010">仅看 上证180 (000010)</option>
+              <option value="000009">仅看 上证380 (000009)</option>
+              <option value="000510">仅看 中证A500 (000510)</option>
+              <option value="000905">仅看 中证500 (000905)</option>
+              <option value="000852">仅看 中证1000 (000852)</option>
+            </select>
+            <button class="btn secondary sm" onclick="loadOfficialCrossIndexFlows(true)">🔄 刷新10指数资金账</button>
+          </div>
+        </div>
+        <div id="officialCrossFlowPills" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;"></div>
+        <div class="two-col">
+          <div>
+            <div style="font-size:13px;font-weight:600;color:#34d399;margin-bottom:6px;">📈 跨指数净流入 Top 20（买盘叠加）</div>
+            <div class="table-wrap" style="max-height:380px;overflow-y:auto;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>代码 / 名称</th>
+                    <th>净流入(亿)</th>
+                    <th>冲击天数</th>
+                    <th>跨指数明细（买盘 - 卖盘）</th>
+                  </tr>
+                </thead>
+                <tbody id="officialInflowBody">
+                  <tr><td colspan="4">加载中...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div>
+            <div style="font-size:13px;font-weight:600;color:#f87171;margin-bottom:6px;">📉 跨指数净流出 / 剔除警示 Top 20（抛压避雷）</div>
+            <div class="table-wrap" style="max-height:380px;overflow-y:auto;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>代码 / 名称</th>
+                    <th>净流出(亿)</th>
+                    <th>冲击天数</th>
+                    <th>跨指数明细（买盘 - 卖盘）</th>
+                  </tr>
+                </thead>
+                <tbody id="officialOutflowBody">
+                  <tr><td colspan="4">加载中...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <details style="margin-bottom:14px;">
+        <summary style="cursor:pointer;padding:10px 14px;background:rgba(15,23,42,0.65);border:1px solid #24324b;border-radius:10px;font-size:13px;color:#94a3b8;user-select:none;">
+          🔬 展开查看：跨指数权重监控、样本外预测准确率、官方公告与多策略科学评分卡（研究参考，平时无需打开）
+        </summary>
+        <div class="card" id="indexWeightRadarCard" style="margin-top:10px;">
+          <div class="card-header">
+            <div>
+              <div class="card-title">🌐 A股 &amp; 港股通跨指数权重调整日科学监控雷达 (Weight-Adjustment &amp; Cap-Breach Radar)</div>
+              <div class="kpi-sub" id="weightRadarBanner">聚焦A股与港股通高被动资金指数：实时校验中证/国证/恒生官方权重上限越界、自由流通靠档与跨境调仓日历（严格区分『实证打分』与『规则监控』）</div>
+            </div>
+            <div class="controls-row">
+              <select id="selRadarScope" onchange="loadIndexWeightRadar(false)">
+                <option value="ALL">全部 (A股 + 港股通)</option>
+                <option value="CN_ASHARE">仅看 A股指数 (含MSCI交叉)</option>
+                <option value="HK_CONNECT">仅看 港股通指数 (含MSCI交叉)</option>
+              </select>
+              <button class="btn secondary sm" onclick="loadIndexWeightRadar(true)">🔄 刷新官方权重诊断</button>
+            </div>
+          </div>
+          <div id="weightRadarMilestones" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;"></div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>指数 / 市场 / 层级</th>
+                  <th>调整周期 &amp; 权重规则</th>
+                  <th>实盘被动规模 (亿RMB)</th>
+                  <th>公告日 &amp; 调权执行日 (E-0)</th>
+                  <th>当前阶段</th>
+                  <th>实时权重越界 / 靠档科学诊断</th>
+                </tr>
+              </thead>
+              <tbody id="weightRadarBody">
+                <tr><td colspan="6">正在加载 A股与港股通跨指数权重监控雷达...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">📐 多策略科学回测评分卡与动态权重分配 (由后台并行算力持续实证校准)</div>
+              <div class="kpi-sub">所有策略均采用严格无前视偏差(PIT)+真实交易成本+周期聚类t检验+DSR防过拟合评分，未验证策略自动降权防止污染荐股</div>
+            </div>
+            <button class="btn secondary sm" onclick="recomputeScorecard()">刷新策略评分</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>策略名称</th>
+                  <th>验证状态</th>
+                  <th>科学评分 (0-100)</th>
+                  <th>单期期望超额</th>
+                  <th>历史样本外胜率</th>
+                  <th>历史组合极端单期</th>
+                  <th>t检验 / DSR</th>
+                  <th>样本量 / 持有天</th>
+                  <th>荐股动态权重</th>
+                </tr>
+              </thead>
+              <tbody id="strategyScorecardBody">
+                <tr><td colspan="9">加载多策略科学评分卡...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">样本外滚动调仓预测准确率核验 (Walk-Forward Out-of-Sample)</div>
+              <button class="btn secondary sm" onclick="loadAccuracy(true)">重新核验准确率</button>
+            </div>
+            <div id="accuracyBox">点击或等待加载历史滚动样本外命中率...</div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">中证指数官方规则与调样公告监控 (CSIndex Official)</div>
+              <button class="btn secondary sm" onclick="syncAnnouncements()">同步最新公告</button>
+            </div>
+            <div id="announcementsBox">加载中...</div>
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <!-- TAB 3: U3 O6 YEAR-ROUND MID/SMALL-CAP MULTIFACTOR CHAMPION (CONCENTRATED TOP-5 / TOP-3) -->
+    <section id="tab-u3-o6" class="tab-pane">
+      <div class="card" id="u3RelayBanner" style="border-left:5px solid #34d399;margin-bottom:14px;">
+        <div class="card-title">🚀 全天候中小盘多因子策略 (O6 精选 5 股)</div>
+        <div class="kpi-sub">正在加载最新收盘操作建议、持有时间与收益预期区间...</div>
+      </div>
+
+      <div class="kpi-grid" id="u3Kpis"></div>
+
+      <div class="card" id="u3DailyRotationCard" style="border-left:5px solid #34d399;margin-bottom:14px;">
+        <div class="card-header" style="margin-bottom:6px;">
+          <div>
+            <div class="card-title">⚡ 每日换仓体检（自动对比持仓与门外最强股）</div>
+            <div class="kpi-sub" id="u3RotMeta">正在加载最新评分时间...</div>
+          </div>
+          <div class="controls-row">
+            <button class="btn sm" onclick="refreshAllLiveScores()">⚡ 刷新实时评分</button>
+            <button class="btn secondary sm" onclick="openU3RulesModal()">📖 纪律与8年实证</button>
+          </div>
+        </div>
+        <div id="u3DailyRotationBody" style="font-size:13px;">正在读取全天候O6独立持仓与实时评分对比...</div>
+      </div>
+
+      <div class="card" style="border-left:4px solid #34d399;margin-bottom:14px;">
+        <div class="card-header" style="margin-bottom:8px;">
+          <div>
+            <div class="card-title">🚀 全天候中小盘(O6)独立收益率曲线</div>
+            <div class="kpi-sub" id="u3TabNavSub">独立账户从起始日一直100%跟买 O6 精选 Top-5，主对比中证1000（同屏对比沪深300）</div>
+          </div>
+          <div class="controls-row">
+            <button class="btn secondary sm" onclick="loadAutopilotPerformance(true)">🔄 刷新曲线</button>
+          </div>
+        </div>
+        <div id="u3TabMiniKpis" class="track-mini-kpis"></div>
+        <div id="u3TabNavLegend" class="nav-legend-bar" aria-label="全天候策略独立曲线图例"></div>
+        <div class="nav-chart-wrap compact">
+          <canvas id="u3TabNavCanvas" style="width:100%;height:265px;display:block;"></canvas>
+          <div id="u3TabNavTooltip" class="nav-chart-tooltip" style="display:none;"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title" id="u3TableTitle">🏆 本期精选买入清单（明确操作建议 · 买卖时间 · 10日收益期望与区间）</div>
+            <div class="kpi-sub" id="u3TableSub">加载中...</div>
+          </div>
+          <div class="controls-row">
+            <button id="u3CompletenessPill" class="mf-pill" onclick="toggleMinefieldPopover(event)">🛡️ 排雷核验加载中...</button>
+            <details class="adv-controls-fold">
+              <summary>⚙️ 参数切换与模型维护（默认推荐 5 只最优）</summary>
+              <div class="controls-row" style="margin-top:8px;">
+                <select id="selU3TopN" onchange="loadU3Dashboard(false)">
+                  <option value="5" selected>🏆 推荐：精选 5 只（每只20% · IR 1.04最优）</option>
+                  <option value="3">⚡ 极致：集中 3 只（每只33% · 每行业≤1只）</option>
+                  <option value="10">⚖️ 适度分散：10 只（每只10%）</option>
+                </select>
+                <label style="font-size:12px;color:#cbd5e1;display:inline-flex;align-items:center;gap:4px;cursor:pointer;" title="开启后除硬门禁外，还会跳过有司法拍卖/轮候冻结/监管问询/低现金红牌提醒的个股">
+                  <input type="checkbox" id="chkU3StrictVeto" onchange="loadU3Dashboard(false)" /> 🛡️ 严选避雷
+                </label>
+                <button class="btn sm" onclick="loadU3Dashboard(true)">🔄 刷新收盘信号</button>
+                <button class="btn secondary sm" onclick="triggerU3Refit()">⚙️ 手动重训</button>
+              </div>
+            </details>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>明确操作建议</th>
+                <th>股票 / 行业 / 规模</th>
+                <th>量化综合评分</th>
+                <th>建议仓位 (100万参考)</th>
+                <th>买入与持有时间计划</th>
+                <th>10日收益期望 &amp; 80%概率区间</th>
+                <th>一句话入选理由 &amp; 避雷提醒</th>
+              </tr>
+            </thead>
+            <tbody id="u3HoldingsBody">
+              <tr><td colspan="7">正在加载精选操作清单...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <details style="margin-bottom:14px;">
+        <summary style="cursor:pointer;padding:10px 14px;background:rgba(15,23,42,0.65);border:1px solid #24324b;border-radius:10px;font-size:13px;color:#94a3b8;user-select:none;">
+          🛟 展开查看：顺延递补候选股（若上方精选股次日一字涨停买不进，或人工核查发现立案/退市雷时依次替补）
+        </summary>
+        <div class="card" style="margin-top:8px;">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>递补顺位</th>
+                  <th>股票 / 行业</th>
+                  <th>量化综合评分</th>
+                  <th>最新价 / 20日涨跌</th>
+                  <th>流通市值 / 日均成交</th>
+                  <th>10日预期超额 / 区间</th>
+                  <th>入选理由 &amp; 避雷提醒</th>
+                </tr>
+              </thead>
+              <tbody id="u3ReserveBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <!-- TAB 4: REAL-TIME MONITOR -->
+    <section id="tab-monitor" class="tab-pane">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">实时价格走势监控与动态卖点/预期落空纠偏引擎</div>
+            <div class="kpi-sub">结合腾讯实时行情、量比脉冲、相对沪深300超额及目标波动兑现窗，实时提示止盈、提前兑现或节点落空调出</div>
+          </div>
+          <button class="btn" onclick="loadMonitorPositions()">🔄 实时刷新行情与卖点信号</button>
+        </div>
+
+        <div class="form-grid" style="margin-top:10px;">
+          <div class="form-field"><label>股票代码</label><input id="monCode" placeholder="如 301308" /></div>
+          <div class="form-field"><label>建仓成本价</label><input id="monPrice" type="number" step="0.01" placeholder="如 88.50" /></div>
+          <div class="form-field"><label>建仓日期</label><input id="monEntryDate" type="date" /></div>
+          <div class="form-field"><label>目标兑现日 (节点)</label><input id="monTargetDate" type="date" /></div>
+          <div class="form-field"><label>事件类型</label><input id="monEventType" value="PROMOTION_500_TO_300" /></div>
+          <div class="form-field" style="display:flex;align-items:flex-end;">
+            <button class="btn secondary" onclick="addManualPosition()">+ 加入实时卖点监控</button>
+          </div>
+        </div>
+
+        <div class="table-wrap" style="margin-top:12px;">
+          <table>
+            <thead>
+              <tr>
+                <th>代码/名称</th>
+                <th>成本价 → 现价</th>
+                <th>今日涨跌 (超额)</th>
+                <th>量比</th>
+                <th>区间浮盈 (折算年化)</th>
+                <th>距目标节点</th>
+                <th>预期有效波动窗</th>
+                <th>实时状态标签</th>
+                <th>动态卖出 / 纠偏操作建议</th>
+                <th>管理</th>
+              </tr>
+            </thead>
+            <tbody id="monitorTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: COMPUTE EXPLORER -->
+    <section id="tab-explorer" class="tab-pane">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">本地算力持续探索引擎 (Priority P0-P3 队列 · 先粗筛有效参数簇 → 再细化平原稳健区)</div>
+            <div class="kpi-sub">自动探索预测模型架构、共识vs非共识资金占用年化、分段潜伏与提前离场窗口，通过 DSR 防过拟合门禁后自动修正多因子权重</div>
+          </div>
+          <div class="controls-row">
+            <button class="btn secondary" onclick="seedExplorer()">播种粗筛任务簇</button>
+            <button class="btn" onclick="stepExplorer(3)">⚡ 立即推进 3 个探索任务</button>
+            <button class="btn success" onclick="toggleDaemon(true)">启动后台持续探索</button>
+            <button class="btn warn" onclick="toggleDaemon(false)">暂停后台守护</button>
+          </div>
+        </div>
+        <div id="explorerStatsBar" class="kpi-grid" style="margin-top:12px;"></div>
+      </div>
+
+      <div class="two-col">
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">🏆 参数探索科学排行榜 (按超额ROCE + 信息比率 + DSR + 平原稳健度综合排序)</div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>阶段</th>
+                  <th>探索假设簇</th>
+                  <th>关键配置</th>
+                  <th>命中率</th>
+                  <th>超额资金年化</th>
+                  <th>信息比率</th>
+                  <th>综合科学分</th>
+                </tr>
+              </thead>
+              <tbody id="explorerLeaderBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">提交高优先级自定义算力探索任务 (P0 抢占式插队)</div>
+          </div>
+          <div class="form-grid">
+            <div class="form-field">
+              <label>优先级</label>
+              <select id="expPrio">
+                <option value="0">P0 最高优先级 (立即插队)</option>
+                <option value="1">P1 高优先级</option>
+                <option value="2">P2 常规粗筛</option>
+              </select>
+            </div>
+            <div class="form-field">
+              <label>窗口模式</label>
+              <select id="expWin">
+                <option value="staged_two_tranche">staged_two_tranche</option>
+                <option value="pre_announce_ambush">pre_announce_ambush</option>
+                <option value="post_announce_drift">post_announce_drift</option>
+              </select>
+            </div>
+            <div class="form-field">
+              <label>概率下限 / 上限</label>
+              <div style="display:flex;gap:4px;">
+                <input type="number" id="expPmin" value="0.50" step="0.02" />
+                <input type="number" id="expPmax" value="0.85" step="0.02" />
+              </div>
+            </div>
+            <div class="form-field">
+              <label>潜伏天数 / 提前离场天</label>
+              <div style="display:flex;gap:4px;">
+                <input type="number" id="expEin" value="9" />
+                <input type="number" id="expEout" value="3" />
+              </div>
+            </div>
+          </div>
+          <button class="btn" onclick="submitCustomExplorerTask()">加入优先算力队列</button>
+
+          <div class="card-title" style="margin:16px 0 8px;">待执行优先级队列预览</div>
+          <div id="explorerQueueBox"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: LLM DRIVER STUDIO -->
+    <section id="tab-llm" class="tab-pane">
+      <div class="two-col">
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">网页端通用 LLM 驱动任务执行器 (支持元提示词自动编译)</div>
+          </div>
+          <div class="form-field" style="margin-bottom:10px;">
+            <label>任务目标 (Task Goal — 可用于执行网页端任意业务任务或量化专题分析)</label>
+            <textarea id="llmGoal">分析沪深300与中证500半年度指数调仓中，为什么“中证500上调至沪深300”必须扣减中证500ETF被动卖盘，并给出3条实操风控准则。</textarea>
+          </div>
+          <div class="form-field" style="margin-bottom:10px;">
+            <label>输入上下文 / JSON 数据 (可选)</label>
+            <textarea id="llmContext" style="min-height:60px;" placeholder="可粘贴公告原文、表格JSON或网页任务数据..."></textarea>
+          </div>
+          <div class="controls-row" style="margin-bottom:10px;">
+            <input id="llmConstraints" placeholder="输出约束 (如: 输出精炼要点或指定JSON字段)" style="flex:1;" />
+            <label style="font-size:12px;color:#94a3b8;"><input type="checkbox" id="llmSynthesize" /> 先用元提示词编译</label>
+            <label style="font-size:12px;color:#94a3b8;"><input type="checkbox" id="llmExpectJson" /> 强制解析 JSON</label>
+            <button class="btn" onclick="runWebLlmTask()">⚡ 调用 LLM 执行任务</button>
+          </div>
+          <pre class="json-view" id="llmTaskOutput">等待执行任务...</pre>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">LLM 供应商与 Key 管理 (默认自动提取 cc-switch · gpt-6.2-sol)</div>
+          </div>
+          <div id="llmProfilesBox" style="margin-bottom:12px;"></div>
+          <div class="form-grid">
+            <div class="form-field"><label>配置名 (Profile)</label><input id="profName" value="default" /></div>
+            <div class="form-field"><label>Base URL</label><input id="profUrl" placeholder="https://xmapi.site" /></div>
+            <div class="form-field"><label>模型 (默认 gpt-6.2-sol)</label><input id="profModel" value="gpt-6.2-sol" /></div>
+            <div class="form-field"><label>自定义 API Key (留空则保留现有)</label><input id="profKey" type="password" placeholder="sk-..." /></div>
+          </div>
+          <button class="btn secondary" onclick="saveLlmProfile()">保存 / 切换自定义 Key 与模型</button>
+
+          <hr style="border:none;border-top:1px solid var(--border);margin:16px 0;" />
+          <div class="card-title" style="margin-bottom:8px;">个股无前视偏差语义因子快速测评</div>
+          <div class="controls-row" style="margin-bottom:10px;">
+            <input id="semCode" value="301308" placeholder="6位股票代码" />
+            <input id="semDate" type="date" />
+            <button class="btn" onclick="runSemanticScore()">执行公告舆情语义打分</button>
+          </div>
+          <pre class="json-view" id="semOutput">输入股票代码测试时点公告与新闻语义评分...</pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 6: MULTI-SOURCE DATA & CROSS-VALIDATION -->
+    <section id="tab-data" class="tab-pane">
+      <div class="kpi-grid" id="dataStorageKpis"></div>
+      <div class="two-col">
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">多数据源交叉印证测试台 (TDX官方盘后包 × 腾讯K线 × Baostock × 新浪复权因子)</div>
+          </div>
+          <div class="controls-row" style="margin-bottom:12px;">
+            <input id="cvCode" value="688041" placeholder="股票代码 (如 688041 检验科创板股/手单位对账)" />
+            <input id="cvDate" value="2026-10-30" type="date" />
+            <button class="btn" onclick="runCrossValidate()">执行三源交叉核验与纠偏</button>
+          </div>
+          <pre class="json-view" id="cvOutput">选择股票与日期，立即验证本地优先与多源互验逻辑...</pre>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">数据质量与可疑数据标注审计表 (Data Quality Audit Trail)</div>
+            <div class="controls-row">
+              <select id="selAuditFilter" onchange="loadDataAudits()">
+                <option value="">全部记录</option>
+                <option value="SUSPICIOUS">仅看 SUSPICIOUS (可疑)</option>
+                <option value="RECONCILED">仅看 RECONCILED (已投票纠偏)</option>
+                <option value="VERIFIED">VERIFIED (一致通过)</option>
+              </select>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>代码</th>
+                  <th>交易日</th>
+                  <th>状态</th>
+                  <th>主源 / 印证源</th>
+                  <th>最大价差% / 量差%</th>
+                  <th>核验说明</th>
+                </tr>
+              </thead>
+              <tbody id="auditTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Deep Research Modal -->
+  <div class="modal-backdrop" id="researchModal">
+    <div class="modal-card">
+      <div class="card-header">
+        <div class="card-title" id="modalTitle">个股深度研判报告</div>
+        <button class="btn secondary sm" onclick="closeModal()">关闭</button>
+      </div>
+      <div id="modalBody">正在调取巨潮公告、东财资讯与 gpt-6.2-sol 生成深度研判意见...</div>
+    </div>
+  </div>
+
+  <!-- Score vs Price Trajectory Modal -->
+  <div class="modal-backdrop" id="scoreHistoryModal" onclick="if(event.target===this) closeScoreHistoryModal()">
+    <div class="modal-card" style="max-width:860px;">
+      <div class="card-header" style="margin-bottom:8px;">
+        <div>
+          <div class="card-title" id="scoreHistModalTitle">📈 评分与股价变化轨迹</div>
+          <div class="kpi-sub" id="scoreHistModalSub">蓝色实线=量化综合评分（左轴） · 橙色虚线=股价走势（右轴）</div>
+        </div>
+        <button class="btn secondary sm" onclick="closeScoreHistoryModal()">关闭</button>
+      </div>
+      <div id="scoreHistKpis" class="track-mini-kpis" style="margin-bottom:10px;"></div>
+      <div class="score-hist-chart-wrap">
+        <canvas id="scoreHistCanvas" style="width:100%;height:245px;display:block;"></canvas>
+        <div id="scoreHistTooltip" class="nav-chart-tooltip" style="display:none;"></div>
+      </div>
+      <div class="table-wrap" style="max-height:260px;overflow-y:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>记录时间 (北京)</th>
+              <th>股价 (较前点)</th>
+              <th>综合评分 (变化)</th>
+              <th>预期超额%</th>
+              <th>排名</th>
+              <th>评分变化核心因子拆解</th>
+            </tr>
+          </thead>
+          <tbody id="scoreHistTableBody">
+            <tr><td colspan="6">加载中...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- Stock Detail Modal (Plain-Language Breakdown for Non-Developers) -->
+  <div class="modal-backdrop" id="stockDetailModal" onclick="if(event.target===this) closeStockDetailModal()">
+    <div class="modal-card" style="max-width:720px;">
+      <div class="card-header" style="margin-bottom:10px;">
+        <div>
+          <div class="card-title" id="stockDetailTitle">股票详细分析与买卖依据</div>
+          <div class="kpi-sub" id="stockDetailSub">全站统一期望口径 · 每一分都对应历史实证超额预期</div>
+        </div>
+        <button class="btn secondary sm" onclick="closeStockDetailModal()">关闭</button>
+      </div>
+      <div id="stockDetailBody"></div>
+    </div>
+  </div>
+
+  <!-- Fresh Empty-Account Top-4 Plan Modal -->
+  <div class="modal-backdrop" id="freshTop4Modal" onclick="if(event.target===this) closeFreshTop4Modal()">
+    <div class="modal-card" style="max-width:760px;">
+      <div class="card-header" style="margin-bottom:10px;">
+        <div>
+          <div class="card-title">💡 空仓起步：本期最推荐的 4 只买入方案</div>
+          <div class="kpi-sub">无需自己挑股，按当前最新评分选出最强的 4 只，等权配置即可</div>
+        </div>
+        <button class="btn secondary sm" onclick="closeFreshTop4Modal()">关闭</button>
+      </div>
+      <div id="freshTop4Body"></div>
+    </div>
+  </div>
+
+  <!-- Optional Rules & System Status Modal -->
+  <div class="modal-backdrop" id="infoDrawerModal" onclick="if(event.target===this) closeInfoDrawerModal()">
+    <div class="modal-card" style="max-width:740px;">
+      <div class="card-header" style="margin-bottom:10px;">
+        <div>
+          <div class="card-title">📖 操作规则说明 &amp; 系统运行状态</div>
+          <div class="kpi-sub">平时照首页指令操作即可；需要了解背后逻辑、评分更新时间或跨市场规则时可在这里查看</div>
+        </div>
+        <button class="btn secondary sm" onclick="closeInfoDrawerModal()">关闭</button>
+      </div>
+      <div id="infoDrawerBody"></div>
+      <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+        <span style="font-size:11.5px;color:#94a3b8;">系统连接状态：</span>
+        <span class="pill ok" id="pillLLM">LLM: 检测中...</span>
+        <span class="pill" id="pillExplorer">算力引擎: 待机</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- U3 O6 Rules, Turnover Empirical Study & 8-Year Backtest Modal -->
+  <div class="modal-backdrop" id="u3RulesModal" onclick="if(event.target===this) closeU3RulesModal()">
+    <div class="modal-card" style="max-width:860px;">
+      <div class="card-header" style="margin-bottom:10px;flex-wrap:nowrap;align-items:flex-start;">
+        <div style="flex:1;min-width:0;">
+          <div class="card-title">📖 全天候中小盘(O6) 操作纪律、换仓频率实证与 8 年档案</div>
+          <div class="kpi-sub" id="u3ModelMetaBanner">加载模型状态与自动维护排期中...</div>
+        </div>
+        <button class="btn secondary sm" style="flex-shrink:0;white-space:nowrap;" onclick="closeU3RulesModal()">关闭</button>
+      </div>
+      <div class="detail-sec" id="u3PlaybookCard" style="border-left:4px solid #38bdf8;">
+        <div class="detail-sec-title">1. 核心操作纪律与为什么保留「满3天换弱」</div>
+        <div id="u3PlaybookBody" style="font-size:12.5px;line-height:1.65;"></div>
+        <div style="margin-top:8px;padding:7px 10px;border-radius:6px;background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.22);font-size:12px;color:#cbd5e1;">
+          💡 <strong>为什么常规换弱保留 3 天观察期？</strong> 2024–2026 逐日扣费回测对比显示：遇排雷红牌或暴涨 ≥+20% 时次日立即卖出；但若仅因日常排名波动把“满3天”放宽到 1~2 天，每周换股从 3.8 次升至 5.4 次，多出的摩擦税费会把净收益拉低约 2.8%~4.3%/年。
+        </div>
+        <div id="u3IndustryCapBar" style="margin-top:8px;display:flex;flex-wrap:wrap;gap:6px;"></div>
+      </div>
+      <div class="detail-sec" id="u3AuditCard">
+        <div class="detail-sec-title">2. 集中度对比与 8 年严格样本外档案（2019–2026 · T+1开盘 · 扣0.15%费用）</div>
+        <div id="u3AuditBody" style="margin-top:6px;">加载中...</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Floating Minefield & Data Completeness Popover (compact, zero page clutter) -->
+  <div class="mf-float-wrap" id="mfFloatWrap" style="display:none;">
+    <div class="mf-popover" id="mfPopover" onclick="event.stopPropagation()">
+      <div class="mf-pop-head">
+        <strong style="font-size:13px;color:#f8fafc;">🛡️ 公告排雷与数据完整度提醒</strong>
+        <button class="btn secondary sm" style="padding:2px 8px;font-size:11px;" onclick="closeMinefieldPopover()">关闭</button>
+      </div>
+      <div id="mfPopoverBody">正在加载排雷核验状态...</div>
+    </div>
+    <button class="mf-pill" id="mfFloatBtn" onclick="toggleMinefieldPopover(event)">🛡️ 排雷核验中...</button>
+  </div>
+
+  <script src="/static/app.js?v=20261201v1"></script>
+</body>
+</html>

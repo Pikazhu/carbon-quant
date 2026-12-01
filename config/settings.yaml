@@ -1,0 +1,50 @@
+system:
+  name: "CarbonQuant Multi-Factor & Index Rebalancing Engine"
+  version: "1.0.0"
+  host: "127.0.0.1"
+  port: 8688
+  data_dir: "data_store"
+  timezone: "Asia/Shanghai"
+
+llm:
+  default_profile: "default"
+  default_model: "gpt-6.2-sol"
+  cc_switch_db_auto_discover: true
+  timeout_seconds: 60
+  max_retries: 2
+  semantic_blend_max_weight: 0.20
+
+data:
+  local_first: true
+  cross_validate_price_tol_pct: 0.35
+  cross_validate_volume_tol_pct: 3.0
+  eastmoney_min_interval_sec: 0.40
+  cache_ttl_quotes_sec: 30
+
+trading_costs:
+  commission_rate: 0.0001           # 万1 佣金（双边合计万2 = 0.02%）
+  min_commission_rmb: 5.0
+  stamp_duty_sell_post_20230828: 0.0005  # 2023-08-28起千0.5（万5）仅卖出单边
+  stamp_duty_sell_pre_20230828: 0.0010   # 2023-08-28前千1仅卖出单边
+  transfer_fee_rate: 0.00001        # 过户费万0.1双边（显性双边总费率 = 0.072% 万7.2）
+  base_slippage_bps: 4.0            # 百万级限价单轻滑点 4 bps/边（双边含滑点约 0.15%）
+  impact_coeff: 0.12                # 参与率平方根冲击系数
+
+explorer:
+  max_cpu_workers: 6                # 20核机器默认后台使用6核，预留算力响应P0实时任务
+  coarse_keep_ratio: 0.30           # 粗筛保留前30%进入精调
+  min_oos_positive_fold_ratio: 0.60 # 样本外滚动窗口正超额胜率下限
+  plateau_neighbor_radius: 1        # 参数平原邻域稳健性半径
+
+strategies:
+  default_weights:
+    csi_index_rebalance: 0.22
+    csi1000_rebalance_flow: 0.22
+    calendar_style_rotation: 0.20
+    index_weight_adjust: 0.14
+    dividend_fcf_quality: 0.10
+    hstech_weight_cap: 0.05
+    pead_earnings_drift: 0.02
+    chip_concentration: 0.02
+    cross_sectional_momentum: 0.01
+    share_buyback_event: 0.02

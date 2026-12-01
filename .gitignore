@@ -1,0 +1,42 @@
+# Secrets & local overrides
+.env
+.env.*
+config/llm_profiles.local.json
+
+# Local persistent data warehouse & SQLite databases
+data_store/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.parquet
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+logs/
+
+# ML training artifacts & model checkpoints
+catboost_info/
+*.log
+*.pkl
+*.joblib
+*.pt
+*.pth
+*.cbm
+*.onnx
+
+# Virtual environments
+.venv/
+venv/
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+

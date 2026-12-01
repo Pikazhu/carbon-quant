@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "carbon-quant"
+version = "1.0.0"
+description = "Scientific Multi-Factor + LLM Quantitative Research & Trading System for A-Share Index Rebalancing and Multi-Strategy Alpha"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pandas>=2.2",
+    "numpy>=2.0",
+    "scipy>=1.13",
+    "scikit-learn>=1.5",
+    "lightgbm>=4.3",
+    "pyarrow>=16.0",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "httpx>=0.27",
+    "requests>=2.31",
+    "pydantic>=2.7",
+    "baostock>=0.8.8",
+    "openpyxl>=3.1",
+    "xlrd>=2.0",
+    "pyyaml>=6.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["carbon_quant*"]

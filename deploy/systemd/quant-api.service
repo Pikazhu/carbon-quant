@@ -1,0 +1,22 @@
+[Unit]
+Description=CarbonQuant Multi-Factor & Index Rebalancing API + Web Workbench
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=richard
+Group=richard
+WorkingDirectory=/srv/quant/app
+Environment=PYTHONPATH=/srv/quant/app
+Environment=PYTHONUNBUFFERED=1
+Environment=CARBON_HOST=127.0.0.1
+Environment=CARBON_PORT=8100
+ExecStart=/srv/quant/.venv/bin/uvicorn carbon_quant.api.app:app --host 127.0.0.1 --port 8100 --proxy-headers
+Restart=always
+RestartSec=3
+CPUWeight=10000
+KillSignal=SIGTERM
+TimeoutStopSec=25
+
+[Install]
+WantedBy=multi-user.target

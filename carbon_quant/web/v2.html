@@ -1,0 +1,491 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CarbonQuant | 量化决策工作台</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Newsreader:opsz,wght@6..72,600;6..72,700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/v2.css?v=20261130v4" />
+</head>
+<body>
+  <header class="masthead" id="v2Masthead">
+    <div class="masthead-inner">
+      <a href="/" class="brand-wordmark">CarbonQuant</a>
+      <nav class="primary-nav" aria-label="主工作区导航">
+        <button type="button" class="nav-link active" data-tab="tab-home">今日最优操作</button>
+        <button type="button" class="nav-link" data-tab="tab-index-rebal">指数调整策略</button>
+        <button type="button" class="nav-link" data-tab="tab-u3-o6">全天候中小盘 O6</button>
+      </nav>
+      <div class="masthead-actions">
+        <a href="/legacy" class="switch-link">旧版界面</a>
+        <button type="button" class="btn-primary" id="v2BtnRefresh" onclick="refreshAllV2()">刷新实时评分</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- TAB 1: HOME -->
+    <section id="tab-home" class="tab-pane active">
+      <div class="verdict-header" id="v2HomeVerdict">
+        <div class="verdict-main">
+          <h1 class="verdict-h1">正在加载今日操作建议</h1>
+          <p class="verdict-sub">正在读取最新实时持仓、港股通结算约束与全市场量化评分。</p>
+        </div>
+        <div class="verdict-links">
+          <button type="button" class="text-action" onclick="openV2FreshTop4Modal()">空仓参考方案</button>
+          <button type="button" class="text-action" onclick="openV2InfoModal()">规则与运行状态</button>
+        </div>
+      </div>
+
+      <div class="metric-strip" id="v2HomeMetrics"></div>
+
+      <section class="editorial-sec">
+        <div class="sec-head">
+          <div>
+            <h2 class="sec-h2">今日执行指令与当前持仓</h2>
+            <p class="sec-sub" id="v2OrdersMeta">单期操作控制在 2 分钟内完成，每条标的均附全站统一评分、买卖窗口与大概率收益区间。</p>
+          </div>
+          <button type="button" class="text-action" id="v2BtnFreshTop4Inline" style="display:none;" onclick="openV2FreshTop4Modal()">空仓起步 Top-4 方案</button>
+        </div>
+
+        <div class="paper-sheet" id="v2HomeOrdersSheet">
+          <p class="empty-note">正在读取实时买卖指令单...</p>
+        </div>
+
+        <div id="v2HomeExitBox"></div>
+      </section>
+
+      <section class="editorial-sec" id="v2PerfSection">
+        <div class="sec-head">
+          <div>
+            <h2 class="sec-h2">实盘跟踪收益率曲线</h2>
+            <p class="sec-sub" id="v2PerfSub">开盘价成交，收盘价扣费记账；点击下方图例可切换对比基准。</p>
+          </div>
+          <div class="segmented" role="tablist" aria-label="收益曲线视图切换" id="v2ChartViewSeg">
+            <button type="button" class="seg-btn active" data-view="all" onclick="setV2ChartView('all')">三图同屏</button>
+            <button type="button" class="seg-btn" data-view="combined" onclick="setV2ChartView('combined')">整体策略</button>
+            <button type="button" class="seg-btn" data-view="index" onclick="setV2ChartView('index')">指数调整</button>
+            <button type="button" class="seg-btn" data-view="u3" onclick="setV2ChartView('u3')">全天候 O6</button>
+          </div>
+        </div>
+
+        <div class="chart-panel" id="v2PanelCombined">
+          <div class="chart-head">
+            <div>
+              <div class="chart-title">整体策略累计收益</div>
+              <div class="chart-sub" id="v2SubCombined">黄金窗做指数调仓，空窗期无缝切换全天候中小盘 O6</div>
+            </div>
+          </div>
+          <div class="chart-kpis" id="v2KpiCombined"></div>
+          <div class="chart-legend" id="v2LegendCombined"></div>
+          <div class="chart-canvas-wrap">
+            <canvas id="v2ChartCombined"></canvas>
+            <div class="chart-tooltip" id="v2TipCombined" style="display:none;"></div>
+          </div>
+        </div>
+
+        <div class="chart-grid-split" id="v2GridSubCharts">
+          <div class="chart-panel" id="v2PanelIdx">
+            <div class="chart-head">
+              <div>
+                <div class="chart-title">指数调整独立收益</div>
+                <div class="chart-sub" id="v2SubIdx">仅参与指数调仓与靠档窗口，空窗期全额持币</div>
+              </div>
+              <button type="button" class="text-action" onclick="switchV2Tab('tab-index-rebal')">进入策略页</button>
+            </div>
+            <div class="chart-kpis" id="v2KpiIdx"></div>
+            <div class="chart-legend" id="v2LegendIdx"></div>
+            <div class="chart-canvas-wrap compact">
+              <canvas id="v2ChartIdx"></canvas>
+              <div class="chart-tooltip" id="v2TipIdx" style="display:none;"></div>
+            </div>
+          </div>
+
+          <div class="chart-panel" id="v2PanelU3">
+            <div class="chart-head">
+              <div>
+                <div class="chart-title">全天候中小盘 O6 独立收益</div>
+                <div class="chart-sub" id="v2SubU3">一直跟买 O6 精选 Top-5，主对比中证 1000 并同屏参考沪深 300</div>
+              </div>
+              <button type="button" class="text-action" onclick="switchV2Tab('tab-u3-o6')">进入换仓体检</button>
+            </div>
+            <div class="chart-kpis" id="v2KpiU3"></div>
+            <div class="chart-legend" id="v2LegendU3"></div>
+            <div class="chart-canvas-wrap compact">
+              <canvas id="v2ChartU3"></canvas>
+              <div class="chart-tooltip" id="v2TipU3" style="display:none;"></div>
+            </div>
+          </div>
+        </div>
+
+        <details class="clean-details">
+          <summary>展开查看：三套账户模拟持仓明细与历史成交流水（默认收起）</summary>
+          <div class="details-body">
+            <div class="sec-head" style="margin-bottom:12px;">
+              <div class="segmented" id="v2LedgerTrackSeg">
+                <button type="button" class="seg-btn active" data-track="combined" onclick="selectV2LedgerTrack('combined')">整体量化主账户</button>
+                <button type="button" class="seg-btn" data-track="index_rebalance" onclick="selectV2LedgerTrack('index_rebalance')">指数调整独立</button>
+                <button type="button" class="seg-btn" data-track="u3_all_weather" onclick="selectV2LedgerTrack('u3_all_weather')">全天候 O6 独立</button>
+              </div>
+              <span class="sec-sub tnum" id="v2LedgerCount"></span>
+            </div>
+
+            <div class="sheet-block">
+              <h3 class="block-h3" id="v2LedgerHoldTitle">当前模拟跟踪持仓</h3>
+              <div class="table-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>股票</th>
+                      <th>市场</th>
+                      <th>仓位</th>
+                      <th>买入日与成本</th>
+                      <th>最新价与日涨跌</th>
+                      <th>累计浮盈</th>
+                      <th>计划退出日</th>
+                      <th>来源策略</th>
+                    </tr>
+                  </thead>
+                  <tbody id="v2LedgerHoldBody">
+                    <tr><td colspan="8">正在读取账户持仓...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="sheet-block">
+              <h3 class="block-h3">历史成交流水</h3>
+              <div class="table-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>成交日</th>
+                      <th>方向</th>
+                      <th>股票</th>
+                      <th>市场</th>
+                      <th>仓位</th>
+                      <th>成交价</th>
+                      <th>估算费率</th>
+                      <th>已实现盈亏</th>
+                      <th>港股通解锁日</th>
+                      <th>指令理由</th>
+                    </tr>
+                  </thead>
+                  <tbody id="v2LedgerTradeBody">
+                    <tr><td colspan="10">正在读取成交流水...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </details>
+      </section>
+    </section>
+
+    <!-- TAB 2: INDEX REBALANCE -->
+    <section id="tab-index-rebal" class="tab-pane">
+      <div class="verdict-header">
+        <div class="verdict-main">
+          <h1 class="verdict-h1">指数调整与被动资金流策略</h1>
+          <p class="verdict-sub" id="v2IdxHeroSub">中证官方名单确认后按剩余期望空间、被动资金冲击天数与排雷状态排序。</p>
+        </div>
+        <div class="verdict-links">
+          <button type="button" class="text-action" onclick="switchV2Tab('tab-home')">返回今日主页</button>
+        </div>
+      </div>
+
+      <div class="metric-strip" id="v2IdxMetrics"></div>
+
+      <section class="editorial-sec">
+        <div class="sec-head">
+          <div>
+            <h2 class="sec-h2">指数调整独立净值曲线</h2>
+            <p class="sec-sub" id="v2TabIdxSub">仅参与调仓与靠档期，非事件窗口保持空仓持币。</p>
+          </div>
+        </div>
+        <div class="chart-panel">
+          <div class="chart-kpis" id="v2TabIdxKpi"></div>
+          <div class="chart-legend" id="v2TabIdxLegend"></div>
+          <div class="chart-canvas-wrap compact">
+            <canvas id="v2TabIdxCanvas"></canvas>
+            <div class="chart-tooltip" id="v2TabIdxTip" style="display:none;"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="editorial-sec">
+        <div class="sec-head">
+          <div>
+            <h2 class="sec-h2">候选标的综合评分榜</h2>
+            <p class="sec-sub" id="v2IdxRecSub">按全站统一期望口径排序；点击评分历史可查看因子得分与股价同步变化。</p>
+          </div>
+          <div class="inline-controls">
+            <button type="button" class="btn-ghost" onclick="loadV2Recommendations(true)">重算评分榜</button>
+          </div>
+        </div>
+        <div class="paper-sheet">
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>股票与现价</th>
+                  <th>指数与事件</th>
+                  <th>综合评分</th>
+                  <th id="v2ThIdxProb">名单状态</th>
+                  <th>净被动买盘</th>
+                  <th>冲击天数</th>
+                  <th>剩余期望超额</th>
+                  <th>买卖窗口与退出日</th>
+                  <th>风控与详情</th>
+                </tr>
+              </thead>
+              <tbody id="v2IdxSignalsBody">
+                <tr><td colspan="9">正在加载候选评分榜...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="editorial-sec">
+        <div class="sec-head">
+          <div>
+            <h2 class="sec-h2">官方调样 10 大指数跨指数资金净冲击</h2>
+            <p class="sec-sub" id="v2OfficialFlowSub">合并计算沪深 300、中证 500、中证 1000、A500、科创 50 等 10 只宽基同步调仓后的真实净买盘与抛压。</p>
+          </div>
+          <select id="v2SelFlowFilter" class="clean-select" onchange="renderV2OfficialFlows()">
+            <option value="ALL">全部 10 大指数</option>
+            <option value="OVERLAP">仅看多指数共振</option>
+            <option value="000300">仅看沪深 300</option>
+            <option value="000905">仅看中证 500</option>
+            <option value="000852">仅看中证 1000</option>
+            <option value="000688">仅看科创 50</option>
+          </select>
+        </div>
+        <div class="flow-grid">
+          <div class="paper-sheet">
+            <h3 class="block-h3">跨指数净流入 Top 15</h3>
+            <div class="table-scroll">
+              <table>
+                <thead>
+                  <tr><th>股票</th><th>净流入</th><th>冲击天数</th><th>指数明细</th></tr>
+                </thead>
+                <tbody id="v2OfficialInflowBody">
+                  <tr><td colspan="4">正在加载资金流入榜...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div class="paper-sheet">
+            <h3 class="block-h3">跨指数净流出 Top 15</h3>
+            <div class="table-scroll">
+              <table>
+                <thead>
+                  <tr><th>股票</th><th>净流出</th><th>冲击天数</th><th>指数明细</th></tr>
+                </thead>
+                <tbody id="v2OfficialOutflowBody">
+                  <tr><td colspan="4">正在加载资金流出榜...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <details class="clean-details">
+          <summary>展开查看：多策略科学评分卡、样本外命中率与中证官方公告</summary>
+          <div class="details-body">
+            <div class="sheet-block">
+              <h3 class="block-h3">多策略科学回测评分卡</h3>
+              <div class="table-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>策略名称</th>
+                      <th>验证状态</th>
+                      <th>科学评分</th>
+                      <th>单期期望超额</th>
+                      <th>样本外胜率</th>
+                      <th>t 检验 / DSR</th>
+                      <th>样本量 / 持有天</th>
+                    </tr>
+                  </thead>
+                  <tbody id="v2ScorecardBody">
+                    <tr><td colspan="7">加载中...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+            <div class="flow-grid" style="margin-top:20px;">
+              <div>
+                <h3 class="block-h3">样本外调仓命中率核验</h3>
+                <div id="v2AccuracyBox">加载中...</div>
+              </div>
+              <div>
+                <h3 class="block-h3">中证官方规则与调样公告</h3>
+                <div id="v2AnnouncementsBox">加载中...</div>
+              </div>
+            </div>
+          </div>
+        </details>
+      </section>
+    </section>
+
+    <!-- TAB 3: U3 O6 -->
+    <section id="tab-u3-o6" class="tab-pane">
+      <div class="verdict-header">
+        <div class="verdict-main">
+          <h1 class="verdict-h1">全天候中小盘多因子 O6</h1>
+          <p class="verdict-sub" id="v2U3HeroSub">聚焦非指数调仓空窗期的常规精选 Top-5 接力与每日宽缓冲换弱留强。</p>
+        </div>
+        <div class="verdict-links">
+          <button type="button" class="text-action" onclick="openV2U3RulesModal()">纪律与 8 年实证</button>
+          <button type="button" class="text-action" onclick="switchV2Tab('tab-home')">返回今日主页</button>
+        </div>
+      </div>
+
+      <div class="metric-strip" id="v2U3Metrics"></div>
+
+      <section class="editorial-sec">
+        <div class="sec-head">
+          <div>
+            <h2 class="sec-h2">每日换仓体检与持有边界</h2>
+            <p class="sec-sub" id="v2U3RotMeta">自动对比当前持仓与门外最强候补，满 3 个交易日且明显落后时提示换弱留强；触发排雷或暴涨 20% 次日直接卖出。</p>
+          </div>
+        </div>
+        <div class="paper-sheet" id="v2U3RotationBody">
+          <p class="empty-note">正在加载全天候 O6 实时评分与持仓体检...</p>
+        </div>
+        <div id="v2U3ExitBox"></div>
+      </section>
+
+      <section class="editorial-sec">
+        <div class="sec-head">
+          <div>
+            <h2 class="sec-h2">全天候 O6 独立收益曲线</h2>
+            <p class="sec-sub" id="v2TabU3Sub">一直跟买精选 Top-5，主对比中证 1000，同屏对比沪深 300。</p>
+          </div>
+        </div>
+        <div class="chart-panel">
+          <div class="chart-kpis" id="v2TabU3Kpi"></div>
+          <div class="chart-legend" id="v2TabU3Legend"></div>
+          <div class="chart-canvas-wrap compact">
+            <canvas id="v2TabU3Canvas"></canvas>
+            <div class="chart-tooltip" id="v2TabU3Tip" style="display:none;"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="editorial-sec">
+        <div class="sec-head">
+          <div>
+            <h2 class="sec-h2" id="v2U3BuyTitle">本期精选买入清单</h2>
+            <p class="sec-sub" id="v2U3BuySub">加载中...</p>
+          </div>
+          <div class="inline-controls">
+            <div class="segmented" id="v2U3TopNSeg" aria-label="持仓集中度选择">
+              <button type="button" class="seg-btn active" data-topn="5" onclick="setV2U3TopN(5)">精选 5 只 (最优)</button>
+              <button type="button" class="seg-btn" data-topn="3" onclick="setV2U3TopN(3)">集中 3 只</button>
+              <button type="button" class="seg-btn" data-topn="10" onclick="setV2U3TopN(10)">分散 10 只</button>
+            </div>
+            <label class="clean-check">
+              <input type="checkbox" id="v2ChkU3Strict" onchange="loadV2U3Dashboard(false)" /> 严选避雷
+            </label>
+            <button type="button" class="btn-ghost" onclick="loadV2U3Dashboard(true)">刷新 O6 信号</button>
+          </div>
+        </div>
+        <div class="paper-sheet">
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>操作建议</th>
+                  <th>股票与行业</th>
+                  <th>量化评分与公告核验</th>
+                  <th>目标仓位</th>
+                  <th>买卖与持有窗口</th>
+                  <th>10 日预期与区间</th>
+                  <th>入选理由与风控排雷</th>
+                </tr>
+              </thead>
+              <tbody id="v2U3BuyBody">
+                <tr><td colspan="7">正在加载全天候精选标的...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <!-- Detail / Info Modal -->
+  <div class="modal-backdrop" id="v2DetailModal" onclick="if(event.target===this) closeV2Modal('v2DetailModal')">
+    <div class="modal-paper">
+      <div class="modal-head">
+        <div class="modal-head-text">
+          <h3 class="modal-title" id="v2DetailTitle">详情拆解</h3>
+          <p class="modal-sub" id="v2DetailSub"></p>
+        </div>
+        <button type="button" class="btn-ghost" onclick="closeV2Modal('v2DetailModal')">关闭</button>
+      </div>
+      <div id="v2DetailBody"></div>
+    </div>
+  </div>
+
+  <!-- Fresh Empty-Account Top-4 Modal -->
+  <div class="modal-backdrop" id="v2FreshTop4Modal" onclick="if(event.target===this) closeV2Modal('v2FreshTop4Modal')">
+    <div class="modal-paper wide">
+      <div class="modal-head">
+        <div class="modal-head-text">
+          <h3 class="modal-title">空仓起步：本期最推荐的 4 只买入方案</h3>
+          <p class="modal-sub">按当前最新剩余赔率选出最强的 4 只标的，等权建仓即可。</p>
+        </div>
+        <button type="button" class="btn-ghost" onclick="closeV2Modal('v2FreshTop4Modal')">关闭</button>
+      </div>
+      <div id="v2FreshTop4Body"></div>
+    </div>
+  </div>
+
+  <!-- Dual-Axis Score Trajectory Modal -->
+  <div class="modal-backdrop" id="v2ScoreHistModal" onclick="if(event.target===this) closeV2Modal('v2ScoreHistModal')">
+    <div class="modal-paper wide">
+      <div class="modal-head">
+        <div class="modal-head-text">
+          <h3 class="modal-title" id="v2ScoreHistTitle">量化评分与股价变化轨迹</h3>
+          <p class="modal-sub" id="v2ScoreHistSub"></p>
+        </div>
+        <button type="button" class="btn-ghost" onclick="closeV2Modal('v2ScoreHistModal')">关闭</button>
+      </div>
+      <div class="metric-strip" id="v2ScoreHistKpis" style="margin-bottom:16px;"></div>
+      <div class="chart-canvas-wrap compact" style="margin-bottom:16px;">
+        <canvas id="v2ScoreHistCanvas"></canvas>
+      </div>
+      <div class="table-scroll" style="max-height:240px;">
+        <table>
+          <thead>
+            <tr><th>时间节点</th><th>评分</th><th>单次变化</th><th>股价</th><th>全市场排名</th><th>因子拆解</th></tr>
+          </thead>
+          <tbody id="v2ScoreHistBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- O6 Rules & 8-Year Audit Modal -->
+  <div class="modal-backdrop" id="v2U3RulesModal" onclick="if(event.target===this) closeV2Modal('v2U3RulesModal')">
+    <div class="modal-paper wide">
+      <div class="modal-head">
+        <div class="modal-head-text">
+          <h3 class="modal-title">全天候中小盘 O6 操作纪律与 8 年实证档案</h3>
+          <p class="modal-sub" id="v2U3ModelMeta">加载中...</p>
+        </div>
+        <button type="button" class="btn-ghost" onclick="closeV2Modal('v2U3RulesModal')">关闭</button>
+      </div>
+      <div id="v2U3RulesBody"></div>
+    </div>
+  </div>
+
+  <script src="/static/v2.js?v=20261201v1"></script>
+</body>
+</html>
