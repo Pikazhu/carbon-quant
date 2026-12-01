@@ -1935,7 +1935,8 @@ class PortfolioOrderEngine:
         e4_str = self.hub.shift_trading_days(e0_str, -CSI_POST_ANNOUNCE_SWAP_STOP_BEFORE_E)
         e3_str = self.hub.shift_trading_days(e0_str, -3)
         e2_str = self.hub.shift_trading_days(e0_str, -2)
-        ambush_start_str = self.hub.shift_trading_days(ann_str, -15)
+        # Empirically verified in EXP 1 (18 cycles): Ann-8 outperforms Ann-15/Ann-10 on NVA vs O6 (+27.2% cap-ann excess)
+        ambush_start_str = self.hub.shift_trading_days(ann_str, -8)
 
         recs_by_code = {str(r["code"]): r for r in recommendations}
         sells: List[Dict[str, Any]] = []
@@ -2947,7 +2948,8 @@ class PortfolioOrderEngine:
         e4_str = self.hub.shift_trading_days(e0_str, -CSI_POST_ANNOUNCE_SWAP_STOP_BEFORE_E)
         e3_str = self.hub.shift_trading_days(e0_str, -3)
         e2_str = self.hub.shift_trading_days(e0_str, -2)
-        ambush_start_str = self.hub.shift_trading_days(ann_str, -15)
+        # Empirically verified in EXP 1 (18 cycles): Ann-8 outperforms Ann-15/Ann-10 on NVA vs O6 (+27.2% cap-ann excess)
+        ambush_start_str = self.hub.shift_trading_days(ann_str, -8)
 
         hs_sched = self.registry.get_index_next_rebalance("HSTECH", ref_date=action_iso, hub=self.hub)
         hs_e0 = str(hs_sched["rebalance_close_date"])
@@ -3116,20 +3118,156 @@ class PortfolioOrderEngine:
         hk_t2_guard_note = ""
         next_milestone = ""
         hk_conflicts_with_ashare = (ambush_start_str <= hs_e0 <= e0_str) or (ambush_start_str <= hs_unlock_if_sold_e0 <= e0_str)
+        hs_e1_thu = self.hub.get_prev_trading_day(hs_e0, include_self=False)
+
+        def _csi_marginal_hurdle(require_confirmed: bool = False) -> float:
+            cands_h = [
+                r
+                for r in recommendations
+                if r.get("strategy_id") in ("csi_index_rebalance", "csi1000_rebalance_flow")
+                and "BUY" in str(r.get("direction", ""))
+                and float(r.get("risk_penalty", 0.0)) < 4.0
+                and (
+                    (not require_confirmed)
+                    or (not off_confirmed_all)
+                    or (str(r["code"]) in off_confirmed_all)
+                    or bool((r.get("extra") or {}).get("is_official_announced"))
+                )
+            ]
+            cands_h.sort(key=_rec_score_key, reverse=True)
+            if not cands_h:
+                return 78.0
+            k_ref = min(CSI_MAX_STOCKS - 1, len(cands_h) - 1)
+            return round(float(cands_h[k_ref].get("final_score") or cands_h[k_ref].get("quant_score") or 78.0), 1)
+
+        def _emit_meritocratic_hk(
+            hurdle_score: float,
+            max_hk_budget: float,
+            avail_ashare_cash: float,
+            stage_tag: str,
+            reason_prefix: str = "港股通跨市场择优（已扣92bp双边费与T+2占资，净评分跑赢当前A股门槛）",
+        ) -> Tuple[float, List[Dict[str, Any]]]:
+            """
+            Meritocratically allocates HK Connect BUY picks whenever net unified score beats `hurdle_score`.
+            Returns (ashare_cash_consumed_pct, qualified_hk_candidates).
+            """
+            if action_iso >= hs_e0:
+                return 0.0, []
+            hk_cands = [
+                r
+                for r in recommendations
+                if r.get("strategy_id") == "hstech_weight_cap"
+                and r.get("event_type") in ("HSTECH_WEIGHT_CAP_UP", "HSTECH_ADD")
+                and "BUY" in str(r.get("direction", ""))
+                and float(r.get("risk_penalty", 0.0)) < 4.0
+                and float(r.get("final_score") or r.get("quant_score") or 0.0) >= hurdle_score
+            ]
+            hk_cands.sort(key=_rec_score_key, reverse=True)
+            hk_cands = hk_cands[:2]
+            if not hk_cands:
+                return 0.0, []
+
+            held_hk_pct_now = sum(
+                float(p["weight_pct"])
+                for p in held_positions
+                if str(p["code"]) not in sold_codes and p["market"] == "HK_CONNECT"
+            )
+            if held_hk_pct_now >= max_hk_budget - 5.0:
+                return 0.0, hk_cands
+
+            new_hk = [r for r in hk_cands if str(r["code"]) not in held_by_code or str(r["code"]) in sold_codes]
+            if not new_hk:
+                return 0.0, hk_cands
+
+            cur_slots = len([p for p in held_positions if str(p["code"]) not in sold_codes]) + len(buy_orders)
+            free_slots = max(0, 5 - cur_slots)
+            if free_slots <= 0:
+                return 0.0, hk_cands
+            new_hk = new_hk[:free_slots]
+
+            total_deployable_hk = round(max(0.0, avail_ashare_cash + hk_locked_cash), 2)
+            alloc_hk = round(min(max_hk_budget - held_hk_pct_now, total_deployable_hk), 1)
+            if alloc_hk < 8.0:
+                return 0.0, hk_cands
+
+            conv_hk = _conviction_weight_targets(new_hk, avail_pct=alloc_hk, max_cap_steady=25.0, max_cap_high_vol=25.0)
+            bought_tot = 0.0
+            for r in new_hk:
+                c_hk = str(r["code"])
+                each_hk = round(float(conv_hk.get(c_hk) or (alloc_hk / len(new_hk))), 1)
+                if each_hk < 5.0:
+                    continue
+                sp_hk = r.get("sell_plan") or {}
+                ex_hk = r.get("extra") or {}
+                p_exit_hk = str(sp_hk.get("target_exit_date") or hs_e1_thu)[:10]
+                unlock_hk = self.hub.shift_trading_days(p_exit_hk, 2)
+                hk_hold_d = int(ex_hk.get("canonical_hk_hold_days") or sp_hk.get("expected_holding_days") or 7)
+                occ = _occupancy_fields(p_exit_hk, "HK_CONNECT", float(r.get("expected_return_pct") or 2.16), default_tdays=hk_hold_d)
+                sr = _score_and_range(r, 76.0, str(ex_hk.get("return_interval_label") or "-5.5% ~ +12.5% (80%区间)"), float(ex_hk.get("empirical_win_rate_pct") or 66.7))
+                cur_hk_px = float(r.get("current_price") or 0.0)
+                lim_hk_px = float(r.get("suggested_buy_limit_price") or ex_hk.get("suggested_buy_limit_price") or (round(cur_hk_px * 1.02, 2) if cur_hk_px > 0 else 0.0))
+                buy_orders.append(
+                    {
+                        "code": c_hk,
+                        "name": str(r["name"]),
+                        "market": "HK_CONNECT",
+                        "market_label": "港股通",
+                        "action_label": f"买入 {each_hk:g}%",
+                        "buy_weight_pct": each_hk,
+                        "target_weight_pct": each_hk,
+                        "current_price": cur_hk_px,
+                        "suggested_buy_limit_price": lim_hk_px or None,
+                        "gap_up_score_rule": str(r.get("gap_up_score_rule") or (f"建议最高买入限价 HK${lim_hk_px:.2f}（防高开追高）" if lim_hk_px > 0 else "")),
+                        "risk_tier_code": str(r.get("risk_tier_code") or "HIGH_BETA_AGGRESSIVE"),
+                        "risk_tier_badge": str(r.get("risk_tier_badge") or "⚡ 高弹性·高波动"),
+                        "plain_tag": f"{reason_prefix} (门槛 {hurdle_score:.1f}分)",
+                        "strategy_id": "hstech_weight_cap",
+                        "event_type": str(r.get("event_type") or "HSTECH_WEIGHT_CAP_UP"),
+                        "stage_tag": stage_tag,
+                        "timing": str(r.get("entry_window") or "港股通限价买入"),
+                        "planned_exit_date": p_exit_hk,
+                        "reason": str(r.get("rationale") or f"恒生科技季检 (权重+{r.get('est_weight_delta_pct', 0):.2f}% · {reason_prefix})"),
+                        "settlement_note": f"⚠️ 港股通 {p_exit_hk} 卖出后资金 T+2 ({unlock_hk}) 才可买 A 股（期内可 T+0 复投港股通）",
+                        **occ,
+                        **sr,
+                    }
+                )
+                bought_tot += each_hk
+            ashare_consumed = round(max(0.0, bought_tot - hk_locked_cash), 2)
+            return ashare_consumed, hk_cands
 
         if in_csi_campaign and action_iso <= ann_str:
-            regime_code = "CSI_STAGE_1_AMBUSH"
-            regime_label = f"{cid} 沪深300调仓潜伏期（70%主仓 + 30%留现金等官宣）"
-            target_reserve_cash_pct = 30.0
-            next_milestone = f"{ann_str} (周五盘后) 中证官方公布名单 → 15:00后系统自动结算并生成 {ann_next_str} 止错与 30% 现金加仓指令"
-            hk_t2_guard_note = (
-                f"港股通 T+2 现金隔离生效：恒生科技 {hs_e0} 卖出资金要到 {hs_unlock_if_sold_e0} (T+2) 才可买A股，"
-                "本期 100% 资金优先留给高胜率 A 股调仓（70%主仓 + 30%官宣弹药），暂不配置港股通避免锁死A股弹药。"
-            )
-
+            # EXP 2 verified: Keep existing O6 holdings in the 30% Stage-1 reserve instead of forcing dead idle cash (+0.35%~+0.53%/cycle)
+            kept_u3_reserve_pct = 0.0
+            u3_holds_now = [p for p in held_positions if str(p["code"]) not in sold_codes and p["strategy_id"] == "u3_midsmall_multifactor"]
             for p in held_positions:
-                if str(p["code"]) not in sold_codes and p["strategy_id"] in ("calendar_style_rotation", "u3_midsmall_multifactor"):
-                    _queue_sell(p, float(p["weight_pct"]), f"进入 {cid} 沪深300调仓潜伏窗，切换全天候底仓至高赔率指数调仓主仓", "开盘/早盘卖出")
+                if str(p["code"]) not in sold_codes and p["strategy_id"] == "calendar_style_rotation":
+                    _queue_sell(p, float(p["weight_pct"]), f"进入 {cid} 沪深300调仓潜伏窗，切换宽基ETF至高赔率指数调仓主仓", "开盘/早盘卖出")
+            if u3_holds_now:
+                # Retain highest-scoring O6 holdings up to 30% as active Stage-1 reserve, liquidate excess to fund 70% CSI ambush
+                u3_ranked = sorted(
+                    u3_holds_now,
+                    key=lambda p: float((recs_by_code.get(str(p["code"])) or {}).get("final_score") or float(p.get("weight_pct") or 0.0)),
+                    reverse=True,
+                )
+                for p in u3_ranked:
+                    pw = float(p["weight_pct"])
+                    if kept_u3_reserve_pct + pw <= 30.5:
+                        kept_u3_reserve_pct += pw
+                    elif kept_u3_reserve_pct < 30.0:
+                        keep_w = round(30.0 - kept_u3_reserve_pct, 1)
+                        kept_u3_reserve_pct += keep_w
+                        _queue_sell(p, round(pw - keep_w, 1), f"进入 {cid} 潜伏窗：保留 {keep_w:g}% O6底仓作Stage-1滚动收益(+0.35%/期)，减仓多余头寸备70%主仓", "开盘/早盘卖出")
+                    else:
+                        _queue_sell(p, pw, f"进入 {cid} 沪深300调仓潜伏窗（仅留最多30% O6作机动储备），切出腾挪70%指数调仓主仓", "开盘/早盘卖出")
+
+            regime_code = "CSI_STAGE_1_AMBUSH"
+            target_reserve_cash_pct = round(max(0.0, 30.0 - kept_u3_reserve_pct), 1)
+            if kept_u3_reserve_pct > 0.5:
+                regime_label = f"{cid} 沪深300调仓潜伏期（70%主仓 + {kept_u3_reserve_pct:g}% O6活水机动备战官宣·实证+0.35%/期）"
+            else:
+                regime_label = f"{cid} 沪深300调仓潜伏期（70%主仓 + 30%留现金等官宣）"
+            next_milestone = f"{ann_str} (周五盘后) 中证官方公布名单 → 15:00后系统自动结算并生成 {ann_next_str} 止错与 30% 弹药加仓指令"
 
             held_stage1_pct = sum(
                 float(p["weight_pct"])
@@ -3137,6 +3275,25 @@ class PortfolioOrderEngine:
                 if str(p["code"]) not in sold_codes and p["strategy_id"] == "csi_index_rebalance"
             )
             avail_for_stage1 = round(max(0.0, ashare_cash + freed_ashare_cash - target_reserve_cash_pct), 2)
+            csi_hurdle_s1 = _csi_marginal_hurdle(require_confirmed=False) + 0.5
+            hk_used_s1, hk_wins_s1 = _emit_meritocratic_hk(
+                csi_hurdle_s1,
+                max_hk_budget=25.0,
+                avail_ashare_cash=avail_for_stage1,
+                stage_tag="STAGE_1_HK_MERIT",
+                reason_prefix="港股通净分超越潜伏期沪深300边际门槛",
+            )
+            avail_for_stage1 = round(max(0.0, avail_for_stage1 - hk_used_s1), 2)
+            if hk_used_s1 > 0 or hk_wins_s1:
+                hk_t2_guard_note = (
+                    f"港股通择优机制触发：即使在 {cid} 调仓期，港股通在扣除92bp+T+2占资(-0.26%重叠成本)后仍跑赢A股门槛 ({csi_hurdle_s1:.1f}分)，"
+                    f"已自动配置港股通（卖出后 {hs_unlock_if_sold_e0} 解锁回A股）。"
+                )
+            else:
+                hk_t2_guard_note = (
+                    f"港股通与A股统一期望竞价：扣除92bp与T+2锁金({hs_e0}→{hs_unlock_if_sold_e0})后，当前港股通未超越 {cid} 潜伏门槛 ({csi_hurdle_s1:.1f}分)，"
+                    "故资金优中选优保留在A股70%主仓+30%机动弹药。"
+                )
 
             if held_stage1_pct < 55.0 and avail_for_stage1 >= 8.0:
                 for r, alloc_w, rsn in _select_csi_stage1_plan(recommendations, held_by_code, avail_for_stage1):
@@ -3178,7 +3335,6 @@ class PortfolioOrderEngine:
             )
             target_reserve_cash_pct = 0.0
             next_milestone = f"{e5_str} 靠档加餐窗；{e2_str}~{e0_str} 统一分批全清收割"
-            hk_t2_guard_note = "A股官宣狙击与换强期全额动用 A 股可用现金；若有港股通 T+2 锁定资金严格跳过不动用。"
 
             prior_swaps = self._count_cycle_post_announce_swaps(ann_str, action_iso, track_id=None)
             for pos, tgt, h_ev, ev_gap in _select_csi_post_announce_swaps(
@@ -3207,6 +3363,70 @@ class PortfolioOrderEngine:
                 )
 
             avail_now = round(max(0.0, ashare_cash + freed_ashare_cash), 2)
+            csi_hurdle_s2 = _csi_marginal_hurdle(require_confirmed=True) + 0.5
+            # If cash is tight, allow an exceptional HK BUY beating weakest CSI holding by >=1.5 pts to rotate one slot
+            if avail_now < 12.0 and action_iso < hs_e0:
+                best_hk_rec = next(
+                    (
+                        r
+                        for r in sorted(
+                            [
+                                r
+                                for r in recommendations
+                                if r.get("strategy_id") == "hstech_weight_cap"
+                                and r.get("event_type") in ("HSTECH_WEIGHT_CAP_UP", "HSTECH_ADD")
+                                and "BUY" in str(r.get("direction", ""))
+                                and float(r.get("risk_penalty", 0.0)) < 4.0
+                            ],
+                            key=_rec_score_key,
+                            reverse=True,
+                        )
+                        if str(r["code"]) not in held_by_code or str(r["code"]) in sold_codes
+                    ),
+                    None,
+                )
+                if best_hk_rec is not None:
+                    hk_sc_top = float(best_hk_rec.get("final_score") or best_hk_rec.get("quant_score") or 0.0)
+                    csi_kept = [
+                        p
+                        for p in held_positions
+                        if str(p["code"]) not in sold_codes
+                        and p.get("market") == "A_SHARE"
+                        and p.get("strategy_id") in ("csi_index_rebalance", "csi1000_rebalance_flow")
+                    ]
+                    if csi_kept and hk_sc_top >= csi_hurdle_s2:
+                        weak_pos = min(
+                            csi_kept,
+                            key=lambda p: float((recs_by_code.get(str(p["code"])) or {}).get("final_score") or 80.0),
+                        )
+                        weak_sc = float((recs_by_code.get(str(weak_pos["code"])) or {}).get("final_score") or 80.0)
+                        if hk_sc_top >= weak_sc + 1.5:
+                            _queue_sell(
+                                weak_pos,
+                                min(25.0, float(weak_pos["weight_pct"])),
+                                f"跨市场择优换仓：港股通 {best_hk_rec['code']}{best_hk_rec['name']} 净分({hk_sc_top:.1f})领先在持A股({weak_sc:.1f})达 +{hk_sc_top - weak_sc:.1f}分",
+                                "09:31–09:45 开盘/早盘卖出腾挪港股通配额",
+                            )
+                            avail_now = round(max(0.0, ashare_cash + freed_ashare_cash), 2)
+
+            hk_used_s2, hk_wins_s2 = _emit_meritocratic_hk(
+                csi_hurdle_s2,
+                max_hk_budget=25.0,
+                avail_ashare_cash=avail_now,
+                stage_tag="STAGE_2_HK_MERIT",
+                reason_prefix="港股通净分超越官宣期A股调仓门槛",
+            )
+            avail_now = round(max(0.0, avail_now - hk_used_s2), 2)
+            if hk_used_s2 > 0 or hk_wins_s2:
+                hk_t2_guard_note = (
+                    f"港股通跨市场择优生效：恒生科技标的在扣92bp与T+2重叠成本后仍超越 {cid} 门槛 ({csi_hurdle_s2:.1f}分)，"
+                    f"已分配港股通仓位（卖出后 {hs_unlock_if_sold_e0} 解锁买A股）。"
+                )
+            else:
+                hk_t2_guard_note = (
+                    f"统一期望择优：当前无港股通候选得分超越 {cid} 官宣期A股门槛 ({csi_hurdle_s2:.1f}分)，A股可用现金优先投向更高赔率官方名单股。"
+                )
+
             for r, alloc_w, is_add_on, cur_w in _select_csi_stage2_allocations(
                 recommendations, held_positions, sold_codes, off_confirmed_all, avail_now, off_300_adds=off_300_adds
             ):
@@ -3316,77 +3536,22 @@ class PortfolioOrderEngine:
             u3_top_pool = (cached_u3_dash.get("holdings") or cached_u3_dash.get("ranked_pool_35") or []) if cached_u3_dash else []
             u3_hurdle = float((u3_top_pool[min(4, len(u3_top_pool) - 1)] if u3_top_pool else {}).get("score_100") or 65.5)
 
-            hk_cands = [
-                r
-                for r in recommendations
-                if r.get("strategy_id") == "hstech_weight_cap"
-                and r.get("event_type") in ("HSTECH_WEIGHT_CAP_UP", "HSTECH_ADD")
-                and "BUY" in str(r.get("direction", ""))
-                and float(r.get("risk_penalty", 0.0)) < 4.0
-                and float(r.get("final_score") or r.get("quant_score") or 0.0) >= u3_hurdle + 0.5
-            ][:2]
-            hk_cands.sort(key=_rec_score_key, reverse=True)
-            hs_e1_thu = self.hub.get_prev_trading_day(hs_e0, include_self=False)
-            hk_budget = 0.0
-            if hk_cands and (not hk_conflicts_with_ashare) and action_iso < hs_e0:
-                hk_budget = 25.0
+            hk_used_off, hk_cands = _emit_meritocratic_hk(
+                u3_hurdle + 0.5,
+                max_hk_budget=25.0,
+                avail_ashare_cash=round(ashare_cash + freed_ashare_cash, 2),
+                stage_tag="HSTECH_QUARTERLY",
+                reason_prefix="港股通恒科季检 · 扣92bp+T+2后跑赢O6",
+            )
+            hk_budget = 25.0 if (hk_cands and action_iso < hs_e0) else 0.0
+            if hk_budget > 0:
                 hk_t2_guard_note = (
-                    f"非 A 股大调期，港股通候选评分跑赢全天候 O6 门槛 ({u3_hurdle:.1f}分)，"
+                    f"非 A 股大调主窗，港股通候选评分超越全天候 O6 门槛 ({u3_hurdle:.1f}分)，"
                     f"稳健分配 {hk_budget:g}%（{hs_e1_thu} 兑现卖出后资金 T+2 解锁回 A 股，期间可 T+0 复投港股通）。"
                 )
-            elif hk_conflicts_with_ashare:
-                hk_t2_guard_note = "当前临近或处于 A 股半年大调重叠窗（上位策略 CSI 评分更高 + 避免 T+2 锁金），资金优先留守 A 股。"
             else:
                 hk_t2_guard_note = f"当前无跑赢 O6 门槛 ({u3_hurdle:.1f}分·已扣92bp双边费与T+2占资) 的港股通标的，100% 留守 A 股更优。"
-
             held_hk_list = [p for p in held_positions if str(p["code"]) not in sold_codes and p["market"] == "HK_CONNECT"]
-            held_hk_pct = sum(float(p["weight_pct"]) for p in held_hk_list)
-            if hk_budget > 0 and held_hk_pct < 15.0:
-                hk_avail = round(ashare_cash + hk_locked_cash + freed_ashare_cash, 2)
-                alloc_hk = min(hk_budget - held_hk_pct, hk_avail)
-                new_hk = [r for r in hk_cands if str(r["code"]) not in held_by_code]
-                if new_hk and alloc_hk >= 8.0:
-                    conv_hk = _conviction_weight_targets(new_hk, avail_pct=alloc_hk, max_cap_steady=25.0, max_cap_high_vol=25.0)
-                    for r in new_hk:
-                        c_hk = str(r["code"])
-                        each_hk = round(float(conv_hk.get(c_hk) or (alloc_hk / len(new_hk))), 1)
-                        if each_hk < 5.0:
-                            continue
-                        sp_hk = r.get("sell_plan") or {}
-                        ex_hk = r.get("extra") or {}
-                        p_exit_hk = str(sp_hk.get("target_exit_date") or hs_e1_thu)[:10]
-                        unlock_hk = self.hub.shift_trading_days(p_exit_hk, 2)
-                        hk_hold_d = int(ex_hk.get("canonical_hk_hold_days") or sp_hk.get("expected_holding_days") or 7)
-                        occ = _occupancy_fields(p_exit_hk, "HK_CONNECT", float(r.get("expected_return_pct") or 2.16), default_tdays=hk_hold_d)
-                        sr = _score_and_range(r, 76.0, str(ex_hk.get("return_interval_label") or "-5.5% ~ +12.5% (80%区间)"), float(ex_hk.get("empirical_win_rate_pct") or 66.7))
-                        cur_hk_px = float(r.get("current_price") or 0.0)
-                        lim_hk_px = float(r.get("suggested_buy_limit_price") or ex_hk.get("suggested_buy_limit_price") or (round(cur_hk_px * 1.02, 2) if cur_hk_px > 0 else 0.0))
-                        buy_orders.append(
-                            {
-                                "code": c_hk,
-                                "name": str(r["name"]),
-                                "market": "HK_CONNECT",
-                                "market_label": "港股通",
-                                "action_label": f"买入 {each_hk:g}%",
-                                "buy_weight_pct": each_hk,
-                                "target_weight_pct": each_hk,
-                                "current_price": cur_hk_px,
-                                "suggested_buy_limit_price": lim_hk_px or None,
-                                "gap_up_score_rule": str(r.get("gap_up_score_rule") or (f"建议最高买入限价 HK${lim_hk_px:.2f}（防高开追高）" if lim_hk_px > 0 else "")),
-                                "risk_tier_code": str(r.get("risk_tier_code") or "HIGH_BETA_AGGRESSIVE"),
-                                "risk_tier_badge": str(r.get("risk_tier_badge") or "⚡ 高弹性·高波动"),
-                                "plain_tag": "港股通恒科季检 · 扣92bp+T+2后跑赢O6",
-                                "strategy_id": "hstech_weight_cap",
-                                "event_type": str(r.get("event_type") or "HSTECH_WEIGHT_CAP_UP"),
-                                "stage_tag": "HSTECH_QUARTERLY",
-                                "timing": str(r.get("entry_window") or "港股通限价买入"),
-                                "planned_exit_date": p_exit_hk,
-                                "reason": str(r.get("rationale") or f"恒生科技季检 (权重+{r.get('est_weight_delta_pct', 0):.2f}% · 跑赢O6)"),
-                                "settlement_note": f"⚠️ 港股通 {p_exit_hk} 卖出后资金 T+2 ({unlock_hk}) 才可买 A 股（期内可 T+0 复投港股通）",
-                                **occ,
-                                **sr,
-                            }
-                        )
 
             # Compare O6 top score head-to-head against monthly Calendar ETF score before defaulting (#18)
             cur_d_tmp = date.fromisoformat(action_iso)
@@ -3691,13 +3856,27 @@ class PortfolioOrderEngine:
                     or bool((r.get("extra") or {}).get("is_official_announced"))
                 )
             ]
+            # Meritocratic cross-market inclusion: also compete HK Connect BUY picks into empty-cash top-4 plan if they outscore CSI!
+            if action_iso < hs_e0:
+                hk_merit_4 = [
+                    r
+                    for r in recommendations
+                    if r.get("strategy_id") == "hstech_weight_cap"
+                    and r.get("event_type") in ("HSTECH_WEIGHT_CAP_UP", "HSTECH_ADD")
+                    and "BUY" in str(r.get("direction", ""))
+                    and float(r.get("risk_penalty", 0.0)) < 4.0
+                    and float(r.get("final_score") or r.get("quant_score") or 0.0) >= (_csi_marginal_hurdle(require_confirmed=bool(off_confirmed_all)) + 0.5)
+                ]
+                csi_pool.extend(hk_merit_4[:1])
             csi_pool.sort(key=_rec_score_key, reverse=True)
             top4_src = csi_pool[:CSI_MAX_STOCKS]
             if top4_src:
                 conv_w4 = _conviction_weight_targets(top4_src, avail_pct=100.0, max_cap_steady=35.0, max_cap_high_vol=25.0)
                 for r in top4_src:
                     cw4 = round(float(conv_w4.get(str(r["code"])) or (100.0 / len(top4_src))), 1)
-                    occ4 = _occupancy_fields(e0_str, "A_SHARE", float(r.get("expected_return_pct") or 2.2), default_tdays=9)
+                    is_hk4 = r.get("strategy_id") == "hstech_weight_cap"
+                    exit4 = str((r.get("sell_plan") or {}).get("target_exit_date") or hs_e1_thu)[:10] if is_hk4 else e0_str
+                    occ4 = _occupancy_fields(exit4, "HK_CONNECT" if is_hk4 else "A_SHARE", float(r.get("expected_return_pct") or 2.2), default_tdays=7 if is_hk4 else 9)
                     sr4 = _score_and_range(r, 82.0, "-8.0% ~ +18.0% (90%区间)", 60.0)
                     mf4 = _extract_modal_fields(r, is_official_default=bool(off_confirmed_all))
                     fresh_top4_plan.append(
@@ -3708,7 +3887,7 @@ class PortfolioOrderEngine:
                             "ref_amount_100w_wan": cw4,
                             "ref_amount_200w_wan": round(cw4 * 2.0, 2),
                             "current_price": float(r.get("current_price") or 0.0),
-                            "planned_exit_date": e0_str,
+                            "planned_exit_date": exit4,
                             **occ4,
                             **sr4,
                             **mf4,

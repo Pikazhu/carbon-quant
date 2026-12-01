@@ -14,6 +14,10 @@ from carbon_quant.llm import get_llm_driver
 from carbon_quant.monitor import get_index_weight_monitor, get_portfolio_order_engine
 from carbon_quant.scoring import get_composer
 from carbon_quant.strategies import CSIRebalanceStrategy, HSTECHWeightCapStrategy, get_u3_midsmall_strategy
+from carbon_quant.strategies.hstech_weight_cap import (
+    build_holder_trim_advice,
+    get_hk_etf_redemption_and_drift_status,
+)
 from carbon_quant.universes import get_index_registry
 
 LIVE_SESSIONS = frozenset({"TRADING_AM", "LUNCH_BREAK", "TRADING_PM"})
@@ -574,6 +578,90 @@ def warm_all_web_snapshots(
     }
 
 
+def _load_curated_param_study(hub: Any) -> Dict[str, Any]:
+    """Load institutional parameter grid experiment results (`EXP 1..5`) for transparent strategy cards."""
+    fp = hub.data_dir / "institutional_param_experiments.json"
+    if not fp.exists():
+        return {"available": False, "rows": []}
+    try:
+        raw = json.loads(fp.read_text(encoding="utf-8"))
+        rows = []
+        e1 = raw.get("exp1_csi300_entry_exit_grid") or []
+        if e1:
+            best1 = e1[0]
+            rows.append(
+                {
+                    "exp_id": "EXP1",
+                    "title": "沪深300潜伏起买点×卖出时点 (18期)",
+                    "best_variant": str(best1.get("label") or "Ann-8 -> E-2"),
+                    "metric_summary": f"均净超额 {best1.get('mean_excess_pct', 0):+.2f}% · 占资 {best1.get('avg_hold_days', 0):.1f}日 · 占资年化 {best1.get('cap_ann_excess_pct', 0):+.1f}%",
+                    "vs_baseline": "击败 Ann-15 / Ann-10 (+1.30%, NVA -0.60%)，已上线缩短潜伏起始日至 Ann-8",
+                    "adopted": True,
+                }
+            )
+        e2 = raw.get("exp2_stage1_o6_reserve") or []
+        e2_10 = next((x for x in e2 if int(x.get("entry_offset_days") or 0) == 10), (e2[0] if e2 else None))
+        if e2_10:
+            rows.append(
+                {
+                    "exp_id": "EXP2",
+                    "title": "Stage-1 30%官宣储备资金留守O6 vs 闲置现金",
+                    "best_variant": "30%留守O6底仓替现金",
+                    "metric_summary": f"单期组合额外增值 {e2_10.get('extra_alpha_from_o6_reserve_pct', 0):+.2f}% (年化约 +{e2_10.get('extra_o6_per_year_2cyc_pct', 0):.2f}%)",
+                    "vs_baseline": "正优化显著（Ann-15达+0.53%/期），已上线 Stage-1 保留最多30% O6活水",
+                    "adopted": True,
+                }
+            )
+        e3 = raw.get("exp3_csi300_twowave") or []
+        if e3:
+            best3 = max(e3, key=lambda x: float(x.get("nva_vs_o6_pct") or -99))
+            tw3 = next((x for x in e3 if "2Wave" in str(x.get("label") or "")), None)
+            rows.append(
+                {
+                    "exp_id": "EXP3",
+                    "title": "沪深300官宣后直持 vs 两段止盈低吸 (17期)",
+                    "best_variant": str(best3.get("label") or "Hold_Ann+1_open->E-1"),
+                    "metric_summary": f"直持净赚 +{best3.get('mean_excess_pct', 0):.2f}% (NVA {best3.get('nva_vs_o6_pct', 0):+.2f}%)"
+                    + (f" vs 两段 +{tw3.get('mean_excess_pct', 0):.2f}%" if tw3 else ""),
+                    "vs_baseline": "证伪早盘+6%/+8%急于止盈：沪深300大票被动买盘平滑，坚持直持至 E-2~E-0",
+                    "adopted": True,
+                }
+            )
+        e4 = raw.get("exp4_csi1000_pure_adds") or []
+        if e4:
+            best4 = next((x for x in e4 if str(x.get("label")) == "E-3->E-0"), max(e4, key=lambda x: float(x.get("nva_vs_o6_pct") or -99)))
+            rows.append(
+                {
+                    "exp_id": "EXP4",
+                    "title": "中证1000纯新进买点甜区实证 (17期)",
+                    "best_variant": str(best4.get("label") or "E-3->E-0"),
+                    "metric_summary": f"仅占资 {best4.get('occ_days', 0):.1f}日赚 +{best4.get('mean_excess_pct', 0):.2f}% (NVA {best4.get('nva_vs_o6_pct', 0):+.2f}% · 胜率 {best4.get('win_rate_pct', 0):.1f}% · t={best4.get('t_stat', 0):+.2f})",
+                    "vs_baseline": "Ann+1→Ann+3仅+0.00%(败)，核心超额集中在最后 E-3→E-0 黄金3日窗",
+                    "adopted": True,
+                }
+            )
+        e5 = raw.get("exp5_star50_chinext_adds") or {}
+        s50 = e5.get("000688") or []
+        cnx = e5.get("399006") or []
+        if s50 or cnx:
+            s_best = next((x for x in s50 if "E-2" in str(x.get("label")) and "Ann+1" in str(x.get("label"))), (s50[0] if s50 else {}))
+            s_bad = next((x for x in s50 if str(x.get("label")) == "E-3->E-0"), {})
+            c_best = next((x for x in cnx if "2Wave" in str(x.get("label"))), (cnx[0] if cnx else {}))
+            rows.append(
+                {
+                    "exp_id": "EXP5",
+                    "title": "科创50(23期) vs 创业板指(16期) 差异化收割",
+                    "best_variant": "科创50提前E-2~E-1兑现 · 创业板指两波段(+6%/-3%)",
+                    "metric_summary": f"科创50 Ann+1→E-2 {s_best.get('mean_excess_pct', 0):+.2f}% (E-3→E-0反亏 {s_bad.get('mean_excess_pct', 0):+.2f}%)；创业板指两波段 +{c_best.get('mean_excess_pct', 0):.2f}% (WR {c_best.get('win_rate_pct', 0):.1f}%, t={c_best.get('t_stat', 0):+.2f})",
+                    "vs_baseline": "已分指数写入硬规则：科创50最后3日禁追并提前E-2退出，创业板指开启+6%/-3%波段",
+                    "adopted": True,
+                }
+            )
+        return {"available": bool(rows), "generated_at": str(raw.get("generated_at") or ""), "rows": rows}
+    except Exception:
+        return {"available": False, "rows": []}
+
+
 def build_hk_connect_radar_snapshot(
     snap_cache: Optional[StaticSnapshotCache] = None,
     force_refresh: bool = False,
@@ -583,7 +671,7 @@ def build_hk_connect_radar_snapshot(
     hub = get_data_hub()
     t_ctx = hub.resolve_action_trading_context()
     action_iso = str(t_ctx["target_action_date"])
-    tag = f"v1|{action_iso}|{session_bucket(t_ctx)}"
+    tag = f"v2|{action_iso}|{session_bucket(t_ctx)}"
 
     def _build() -> Dict[str, Any]:
         reg = get_index_registry()
@@ -596,12 +684,13 @@ def build_hk_connect_radar_snapshot(
         csi_cyc = reg.get_active_or_next_cycle(action_iso)
         ann_str = str(csi_cyc.get("announce_date") or action_iso)[:10]
         e0_str = str(csi_cyc.get("rebalance_close_date") or action_iso)[:10]
-        ambush_start_str = hub.shift_trading_days(ann_str, -15)
+        ambush_start_str = hub.shift_trading_days(ann_str, -8)
 
         hs_sched = reg.get_index_next_rebalance("HSTECH", ref_date=action_iso, hub=hub)
         hs_e0 = str(hs_sched["rebalance_close_date"])[:10]
         hs_e1_thu = hub.get_prev_trading_day(hs_e0, include_self=False)
         hs_t2_unlock = hub.shift_trading_days(hs_e0, 2)
+        drift_status = get_hk_etf_redemption_and_drift_status(hub, as_of_date=action_iso, allow_network=force_refresh)
 
         in_csi_campaign = ambush_start_str <= action_iso <= e0_str
         hk_conflicts_with_ashare = (ambush_start_str <= hs_e0 <= e0_str) or (ambush_start_str <= hs_t2_unlock <= e0_str)
@@ -656,9 +745,11 @@ def build_hk_connect_radar_snapshot(
             occ_days = hk_hold + 2
             hold_eff = max(10.0, float(occ_days))
             ev_pct = round(float(s.expected_return_pct), 2)
+            if hk_conflicts_with_ashare and s.direction == "BUY":
+                ev_pct = round(ev_pct - 0.26, 2)
             ev_15d = round(ev_pct * (15.0 / hold_eff), 3)
             final_sc = round(max(12.0, min(98.0, 54.0 + ev_15d * 8.2 * cred)), 1)
-            beats_o6 = (s.direction == "BUY") and (final_sc >= hurdle_score + 0.5) and (not hk_conflicts_with_ashare)
+            beats_o6 = (s.direction == "BUY") and (final_sc >= hurdle_score + 0.5)
             tgt_w = 12.5 if (beats_o6 and len(buy_cands) >= 2) else (20.0 if beats_o6 else 0.0)
             p_exit = str(s.sell_plan.target_exit_date if s.sell_plan else hs_e1_thu)[:10]
             lim_px = float(ex.get("suggested_buy_limit_price") or (round(s.current_price * 1.02, 2) if s.current_price > 0 else 0.0))
@@ -695,14 +786,15 @@ def build_hk_connect_radar_snapshot(
             )
 
         rec_cnt = sum(1 for c in candidates if c["beats_hurdle"])
-        if hk_conflicts_with_ashare:
+        if rec_cnt > 0:
+            ctx_lbl = f"{csi_cyc.get('cycle_id', '')} 中证调仓重叠期" if hk_conflicts_with_ashare else "非中证大调独立窗口"
+            verdict_banner = (
+                f"择优机制生效（{ctx_lbl} · 对比门槛 {hurdle_score:.1f} 分）：共 {rec_cnt} 只港股通标的在严格扣除 92bp 双边费、T+2 占资、恒科稀释/赎回折损后综合评分仍超越A股上位门槛，已自动推送首页订单。"
+            )
+        elif hk_conflicts_with_ashare:
             verdict_banner = (
                 f"当前处于 {csi_cyc.get('cycle_id', '')} 中证调仓重叠期（上位策略评分门槛 {hurdle_score:.1f} 分），"
-                f"恒生科技 {hs_sched.get('cycle_id', '')} 调权若 {hs_e0} 卖出要到 {hs_t2_unlock} (T+2) 才能解锁买 A 股，故优先让位给更高赔率的 A 股半年度大调；下一次无重叠独立窗（3月/9月）跑赢 O6 将自动推送首页买入。"
-            )
-        elif rec_cnt > 0:
-            verdict_banner = (
-                f"当前为无中证调仓重叠的独立窗口，共 {rec_cnt} 只港股通标的在扣除 92bp 双边费与 +2 日 T+2 占资后综合评分跑赢全天候 O6 门槛 ({hurdle_score:.1f} 分)，已自动同步首页推荐单。"
+                f"已开放港股通同台择优竞价：但扣除 92bp 双边费、{hs_e0}→{hs_t2_unlock}(T+2) 重叠机会成本(-0.26%)与恒科扩编/赎回风险折损后，暂无港股通候选得分超越 A 股主仓，故全额资金优先留守更高赔率的 A 股。"
             )
         else:
             verdict_banner = (
@@ -711,19 +803,22 @@ def build_hk_connect_radar_snapshot(
 
         four_quarters = [
             {"quarter": "Q4 季检 (2月公告→3月首周五)", "overlap": False, "overlap_badge": "独立空窗·无CSI重叠", "competing": "仅对比全天候 O6 (~65.7分)", "rule_note": "同时叠加港股通半年度全面纳调；无上位策略遮挡，跑赢 O6 即推荐"},
-            {"quarter": "Q1 季检 (5月中公告→6月首周五)", "overlap": True, "overlap_badge": "与中证6月大调重叠", "competing": "对比沪深300调仓 (~78+分)", "rule_note": "卖出港股通触发 T+2 锁金，须严防卡住中证黄金加仓窗口"},
+            {"quarter": "Q1 季检 (5月中公告→6月首周五)", "overlap": True, "overlap_badge": "与中证6月大调同台择优", "competing": "对比沪深300调仓 (~78+分)", "rule_note": "开放同台竞价：扣92bp+T+2重叠成本后若跑赢沪深300仍推荐，否则资金留守A股"},
             {"quarter": "Q2 季检 (8月中公告→9月首周五)", "overlap": False, "overlap_badge": "独立空窗·无CSI重叠", "competing": "仅对比全天候 O6 (~65.7分)", "rule_note": "同时叠加港股通半年度全面纳调；无上位策略遮挡，跑赢 O6 即推荐"},
-            {"quarter": "Q3 季检 (11月中公告→12月首周五)", "overlap": True, "overlap_badge": "与中证12月大调重叠", "competing": "对比沪深300调仓 (~78+分)", "rule_note": "比中证提前约1周执行，仅极高赔率且不锁A股弹药时配置"},
+            {"quarter": "Q3 季检 (11月中公告→12月首周五)", "overlap": True, "overlap_badge": "与中证12月大调同台择优", "competing": "对比沪深300调仓 (~78+分)", "rule_note": "比中证提前约1周执行；扣T+2与赎回折损后若超越A股门槛即推荐，否则让位"},
         ]
 
         avoid_trims = []
         for idx_item in (radar.get("indices") or []):
             for b in ((idx_item.get("diagnostics") or {}).get("cap_breaches") or [])[:4]:
-                avoid_trims.append({
+                item_b = {
                     "index_name": idx_item.get("name"),
                     "index_code": idx_item.get("index_code"),
                     **b,
-                })
+                }
+                if str(item_b.get("index_code") or "") == "HSTECH":
+                    item_b = build_holder_trim_advice(item_b, as_of_date=action_iso, hub=hub, e0_date=hs_e0)
+                avoid_trims.append(item_b)
 
         # Load curated empirical comparison rows
         empirical_rows = []
@@ -793,6 +888,8 @@ def build_hk_connect_radar_snapshot(
             },
             "candidates": candidates,
             "avoid_trims": avoid_trims[:10],
+            "style_drift_and_etf_flow": drift_status,
+            "institutional_param_study": _load_curated_param_study(hub),
             "radar": radar,
             "empirical_study": {
                 "assumptions": emp_meta,

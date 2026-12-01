@@ -2483,10 +2483,98 @@ class TestCarbonQuantRigor(unittest.TestCase):
         v2_js = (web_dir / "v2.js").read_text(encoding="utf-8")
         self.assertIn("v2HkRadarSection", v2_html)
         self.assertIn("v2HkCandidatesBody", v2_html)
+        self.assertIn("v2HkDriftBox", v2_html)
+        self.assertIn("v2InstParamStudyBody", v2_html)
+        self.assertIn("style_drift_and_etf_flow", v2_js)
+        self.assertIn("holder_advice", v2_js)
         self.assertIn("loadV2HkConnectRadar", v2_js)
         self.assertLess(v2_html.index('data-tab="tab-home"'), v2_html.index('data-tab="tab-index-rebal"'))
         self.assertLess(v2_html.index('data-tab="tab-index-rebal"'), v2_html.index('data-tab="tab-u3-o6"'))
         self.assertLess(v2_html.index('data-tab="tab-u3-o6"'), v2_html.index('data-tab="tab-ops"'))
+        self.assertIn("style_drift_and_etf_flow", body)
+        self.assertIn("institutional_param_study", body)
+
+    def test_tencent_hk_quote_string_field_meritocratic_hk_csi_routing_and_drift_advice(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import MagicMock, patch
+        from carbon_quant.data.adapters import TencentAdapter
+        from carbon_quant.monitor.portfolio_orders import PortfolioOrderEngine
+        from carbon_quant.strategies.hstech_weight_cap import (
+            build_holder_trim_advice,
+            get_hk_etf_redemption_and_drift_status,
+        )
+
+        # 1. Tencent HK quote with non-numeric 'XIAOMI-W' at index 46 must parse cleanly
+        hk_fields = ["0"] * 50
+        hk_fields[1] = "小米集团-W"
+        hk_fields[3] = "25.66"
+        hk_fields[4] = "26.72"
+        hk_fields[5] = "26.10"
+        hk_fields[31] = "-1.06"
+        hk_fields[32] = "-3.97"
+        hk_fields[44] = "510.2"
+        hk_fields[45] = "640.5"
+        hk_fields[46] = "XIAOMI-W"
+        fake_raw = f'v_r_hk01810="{"~".join(hk_fields)}";\n'.encode("gbk")
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = fake_raw
+        mock_resp.__enter__.return_value = mock_resp
+        mock_resp.__exit__.return_value = False
+        ad = TencentAdapter()
+        with patch("urllib.request.urlopen", return_value=mock_resp):
+            q_out = ad.fetch_quotes(["01810.HK"])
+        self.assertIn("01810.HK", q_out)
+        self.assertAlmostEqual(q_out["01810.HK"]["price"], 25.66, places=2)
+        self.assertAlmostEqual(q_out["01810.HK"]["change_pct"], -3.97, places=2)
+
+        # 2. HSTECH style drift + ETF redemption status & Xiaomi holder advice
+        eng = PortfolioOrderEngine()
+        ds = get_hk_etf_redemption_and_drift_status(eng.hub, as_of_date="2026-12-01", allow_network=False)
+        self.assertIn("redemption_ev_drag_pct", ds)
+        self.assertIn("style_drift_note", ds)
+        if ds["redemption_pressure_active"]:
+            self.assertLess(ds["redemption_ev_drag_pct"], 0.0)
+        adv = build_holder_trim_advice(
+            {"code": "01810.HK", "name": "小米集团-W", "index_code": "HSTECH", "current_weight_pct": 10.36, "cap_pct": 8.0, "delta_pct": -2.36, "est_passive_flow_yi": -63.2},
+            as_of_date="2026-12-01",
+            hub=eng.hub,
+            e0_date="2026-12-04",
+        )
+        self.assertEqual(adv["remaining_tdays_to_e0"], 3)
+        self.assertIn("勿追跌做T", adv["action_badge"])
+        self.assertIn("E+2", adv["holder_advice"])
+
+        # 3. Meritocratic HK BUY inside CSI campaign (2026-12-01) must enter buy_orders when beating CSI hurdle
+        bj = timezone(timedelta(hours=8))
+        csi_recs = [
+            {
+                "code": f"00000{i+1}", "name": f"CSI_{i}", "market": "CN", "strategy_id": "csi_index_rebalance",
+                "index_code": "000300", "event_type": "FRESH_CSI300_ADD", "direction": "BUY",
+                "final_score": 81.0 - i * 0.5, "expected_return_pct": 2.4 - i * 0.1,
+                "current_price": 15.0, "risk_penalty": 0.0, "extra": {"is_official_announced": True},
+            }
+            for i in range(4)
+        ]
+        hk_champ = {
+            "code": "03750.HK", "name": "宁德时代", "market": "HK", "strategy_id": "hstech_weight_cap",
+            "event_type": "HSTECH_ADD", "direction": "BUY", "final_score": 84.5, "expected_return_pct": 3.1,
+            "current_price": 260.0, "suggested_buy_limit_price": 265.2, "risk_penalty": 0.0, "est_weight_delta_pct": 2.17,
+            "sell_plan": {"target_exit_date": "2026-12-03", "expected_holding_days": 3},
+            "extra": {"canonical_hk_hold_days": 3, "empirical_win_rate_pct": 71.4, "return_interval_label": "-6.5% ~ +12.5% (80%区间)"},
+        }
+        hk_laggard = {**hk_champ, "code": "06869.HK", "final_score": 74.0, "expected_return_pct": 1.6}
+        db_snap = self._snapshot_autopilot_tables(eng.hub)
+        try:
+            eng.reset_portfolio(clear_autopilot_history=True)
+            with patch.object(eng.hub, "get_live_quotes", return_value={"000300": {"price": 3950.0, "last_close": 3950.0}, "000001": {"price": 3550.0, "last_close": 3550.0}}), \
+                 patch.object(eng.hub, "get_index_close_map", return_value={"2026-12-01": 3950.0}):
+                sh_win = eng.build_daily_order_sheet(csi_recs + [hk_champ], now_utc=datetime(2026, 12, 1, 10, 0, tzinfo=bj).astimezone(timezone.utc), auto_settle=False)
+                self.assertTrue(any(b["code"] == "03750.HK" and b["market"] == "HK_CONNECT" for b in sh_win["buy_orders"]))
+                sh_lose = eng.build_daily_order_sheet(csi_recs + [hk_laggard], now_utc=datetime(2026, 12, 1, 10, 0, tzinfo=bj).astimezone(timezone.utc), auto_settle=False)
+                self.assertFalse(any(b["market"] == "HK_CONNECT" for b in sh_lose["buy_orders"]))
+        finally:
+            self._restore_autopilot_tables(eng.hub, db_snap)
+            eng._reconciled_nav_sig = None
 
 
 if __name__ == "__main__":

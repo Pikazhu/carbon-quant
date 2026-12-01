@@ -159,6 +159,8 @@ class CSI1000RebalanceFlowStrategy(BaseQuantStrategy):
         tdays = self.hub.get_trading_days((d_reb - timedelta(days=20)).isoformat(), reb_close)
         e5_date = tdays[-6] if len(tdays) >= 6 else (d_reb - timedelta(days=7)).isoformat()
         e3_date = tdays[-4] if len(tdays) >= 4 else (d_reb - timedelta(days=4)).isoformat()
+        td_to_reb = max(0, int(self.hub.count_trading_days_between(cutoff, reb_close)))
+        is_late_e3_sweet_spot = is_official and 1 <= td_to_reb <= 4
 
         rows: List[Dict[str, Any]] = []
         if is_official:
@@ -278,9 +280,13 @@ class CSI1000RebalanceFlowStrategy(BaseQuantStrategy):
                     capital_annualized_return_pct=cap_ann,
                     as_of_date=cutoff,
                     entry_window=(
-                        f"官方公告次日 ({ann_date}+1) 或 {e5_date}~{e3_date} 分批买入纯新进篮子"
-                        if is_official
-                        else f"待 {ann_date} 中证官方公告确认后次日 (ANN+1) 或 {e5_date} 再出手（零预测误差！）"
+                        f"🎯 【中证1000尾盘黄金3日窗 ({cutoff[5:]}→{reb_close[5:]})】17期实证E-3→E-0净赚+1.02%(仅占资3日·胜率76.5%·t=+3.84)"
+                        if is_late_e3_sweet_spot
+                        else (
+                            f"官方公告次日 ({ann_date}+1) 或 {e3_date}~{reb_close} 分批买入纯新进篮子"
+                            if is_official
+                            else f"待 {ann_date} 中证官方公告确认后次日 (ANN+1) 或 {e3_date} 再出手（零预测误差！）"
+                        )
                     ),
                     sell_plan=SellPlan(
                         expected_peak_window=f"{e3_date} ~ {reb_close} (中证1000被动ETF调仓峰值)",
@@ -299,11 +305,12 @@ class CSI1000RebalanceFlowStrategy(BaseQuantStrategy):
                         f"[中证1000纯新进·22期实证t={t_est:.2f} / 2023-26 t=+3.23~+5.78] "
                         f"{'已获中证官方公告确认（零预测误差，已剔除500→1000降级对冲卖盘）' if is_official else f'公告前规则候选观察（待 {ann_date} 官方名单确认后即刻切换实战）'}，"
                         f"预估单向被动增配 {r['flow_yi']:.2f}亿 ({r['flow_days']:.2f}天ADV)；"
-                        f"历史22期公告后净超额 {base_ex:+.2f}%、10年最差仅 {worst_est:.2f}%，建议分散篮子在 {reb_close} 收盘前兑现。"
+                        f"历史17期公告次日→E-0净超额+1.60%(WR 76.5%)，其中E-3→E-0最后3日集中贡献+1.02%(NVA_O6 +0.66%, t=+3.84)，建议持有至 {reb_close} 收盘前兑现。"
                     ),
                     extra={
                         "is_official_announced": is_official,
                         "official_status": "CONFIRMED_ADD" if is_official else "PRE_ANNOUNCE_WATCH",
+                        "is_late_e3_sweet_spot": is_late_e3_sweet_spot,
                         "cross_index_events": r.get("cross_index_events") if isinstance(r.get("cross_index_events"), list) else [],
                         "cross_index_flow_summary": str(r.get("cross_index_flow_summary") or ""),
                         "announce_date": ann_date,

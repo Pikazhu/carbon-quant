@@ -242,7 +242,15 @@ class TencentAdapter:
                     continue
                 orig_key = key_of.get(k, k[2:])
                 is_hk = k.startswith("hk")
-                fnum = lambda idx: float(vals[idx]) if idx < len(vals) and vals[idx] not in ("", "-", None) else 0.0
+                def _fnum(idx: int) -> float:
+                    if idx >= len(vals) or vals[idx] in ("", "-", None):
+                        return 0.0
+                    try:
+                        return float(vals[idx])
+                    except (ValueError, TypeError):
+                        return 0.0
+
+                fnum = _fnum
                 price = fnum(3)
                 last_close = fnum(4)
                 raw_amt = fnum(37)

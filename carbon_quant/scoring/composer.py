@@ -714,6 +714,23 @@ class MultiStrategyComposer:
         except Exception:
             live_q_gap_map = {}
 
+        hk_t2_overlaps_csi = False
+        try:
+            from carbon_quant.universes.index_registry import get_index_registry
+
+            reg_hk = get_index_registry()
+            csi_c = reg_hk.get_active_or_next_cycle(today_iso)
+            ann_csi = str(csi_c.get("announce_date") or "")[:10]
+            e0_csi = str(csi_c.get("rebalance_close_date") or "")[:10]
+            amb_csi = self.hub.shift_trading_days(ann_csi, -8) if ann_csi else ""
+            hs_c = reg_hk.get_index_next_rebalance("HSTECH", ref_date=today_iso, hub=self.hub)
+            hs_e0_c = str(hs_c.get("rebalance_close_date") or "")[:10]
+            hs_t2_c = self.hub.shift_trading_days(hs_e0_c, 2) if hs_e0_c else ""
+            if amb_csi and e0_csi and hs_e0_c:
+                hk_t2_overlaps_csi = (amb_csi <= hs_e0_c <= e0_csi) or (amb_csi <= hs_t2_c <= e0_csi)
+        except Exception:
+            hk_t2_overlaps_csi = False
+
         for code, sig_list in all_by_code.items():
             primary = sig_list[0]
             if primary.strategy_id == "csi_index_rebalance":
@@ -905,6 +922,27 @@ class MultiStrategyComposer:
             sp_days = primary.sell_plan.expected_holding_days if primary.sell_plan else 0
             if is_hk_mkt:
                 hk_hold = float(prim_extra.get("canonical_hk_hold_days") or sp_days or 7.0)
+                red_drag = float(prim_extra.get("redemption_ev_drag_pct") or 0.0)
+                if red_drag < 0:
+                    hs_f15 = float(prim_extra.get("hstech_15d_net_flow_yi") or 0.0)
+                    ev_breakdown.append(
+                        {
+                            "key": "hk_etf_redemption_drift",
+                            "label": "恒科30→50扩编稀释与ETF赎回风险",
+                            "delta_pct": 0.0,
+                            "detail": f"底层基础期望已预先扣除 {red_drag:+.2f}% 风险折损（恒科30→50扩编稀释 + 近15日境内ETF净流动 {hs_f15:+.1f}亿）",
+                        }
+                    )
+                if hk_t2_overlaps_csi and primary.direction == "BUY":
+                    total_ev_pct = round(total_ev_pct - 0.26, 3)
+                    ev_breakdown.append(
+                        {
+                            "key": "hk_csi_t2_overlap",
+                            "label": "港股通T+2与中证大调窗重叠机会成本",
+                            "delta_pct": -0.26,
+                            "detail": "卖出港股通触发 T+2 锁金与 6/12 月 A 股半年度调仓窗重叠，扣减额外机会成本 -0.26%",
+                        }
+                    )
                 # Charge mandatory +2 trading days of T+2 A-share settlement cash lockup!
                 hold_days = max(10.0, hk_hold + 2.0)
                 ev_breakdown.append(

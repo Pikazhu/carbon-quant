@@ -1175,9 +1175,29 @@ async function loadV2HkConnectRadar(forceRefresh = false) {
       const cls = Number(ov.recommended_count || 0) > 0 ? 'status-clear' : 'status-watch';
       banner.innerHTML = `<div class="exit-strip ${cls}" style="margin-top:0;">
         <div class="exit-head">
-          <span class="exit-title">上位策略与重叠期判定 · 当前对照：${_esc(ov.competing_strategy_label || '--')} (${Number(ov.hurdle_score_100 || 0).toFixed(1)}分门槛)</span>
+          <span class="exit-title">跨市场同台择优判定 · 当前对照门槛：${_esc(ov.competing_strategy_label || '--')} (${Number(ov.hurdle_score_100 || 0).toFixed(1)}分)</span>
         </div>
         <div class="cell-sub" style="margin-top:4px;color:var(--ink-primary);">${_esc(ov.verdict_banner || '')}</div>
+      </div>`;
+    }
+    const driftBox = document.getElementById('v2HkDriftBox');
+    const sd = d.style_drift_and_etf_flow || {};
+    if (driftBox && sd.constituent_count) {
+      const redActive = Boolean(sd.redemption_pressure_active);
+      const clsD = redActive ? 'status-watch' : 'status-clear';
+      const hsFlow = Number(sd.hstech_15d_net_flow_yi || 0);
+      const inFlow = Number(sd.hk_internet_5d_net_flow_yi || 0);
+      driftBox.innerHTML = `<div class="exit-strip ${clsD}" style="margin-top:0;">
+        <div class="exit-head">
+          <span class="exit-title">恒生科技成分漂移 (${sd.prior_constituent_count || 30}→${sd.constituent_count}只) 与跨 ETF 资金申赎监测</span>
+          <span class="status-cell ${redActive ? 'warn' : 'ok'}">${redActive ? `赎回折损 ${Number(sd.redemption_ev_drag_pct || -0.30).toFixed(2)}% 已生效` : '申赎平稳'}</span>
+        </div>
+        <div class="cell-sub" style="margin-top:5px;color:var(--ink-primary);">
+          ${_esc(sd.style_drift_note || '')}
+        </div>
+        <div class="cell-sub" style="margin-top:4px;">
+          近15日恒科ETF净流动：<strong>${fmtSigned(hsFlow)}亿</strong> · 港股通互联网(931637·15%上限)近5日：<strong>${fmtSigned(inFlow)}亿</strong> · ${_esc(sd.pure_internet_contrast_note || '')}
+        </div>
       </div>`;
     }
     if (qStrip) {
@@ -1232,9 +1252,13 @@ async function loadV2HkConnectRadar(forceRefresh = false) {
     if (avoidBox) {
       avoidBox.innerHTML = trims.length
         ? `<div class="exit-strip status-watch" style="margin-top:0;">
-            <div class="exit-head"><span class="exit-title">港股通权重越界压仓 / 剔除规避名单 (E-0 前实证跑输 -1.58%)</span></div>
-            <div class="cell-sub" style="margin-top:4px;color:var(--ink-primary);">
-              ${trims.slice(0, 6).map(t => `<strong>${_esc(t.code)} ${_esc(t.name)}</strong> (${_esc(t.index_name)} ${t.current_weight_pct}%→${t.cap_pct ?? t.target_cap_pct ?? 8}%, 估卖${Math.abs(Number(t.est_passive_flow_yi || 0)).toFixed(0)}亿)`).join(' · ')}
+            <div class="exit-head"><span class="exit-title">港股通权重越界压仓 / 剔除持仓应对指引 (E-0 前被动抛压区)</span></div>
+            <div style="margin-top:6px;display:flex;flex-direction:column;gap:6px;">
+              ${trims.slice(0, 6).map(t => `<div class="cell-sub" style="color:var(--ink-primary);line-height:1.45;">
+                <strong>${_esc(t.code)} ${_esc(t.name)}</strong> (${_esc(t.index_name)} ${t.current_weight_pct}%→${t.cap_pct ?? t.target_cap_pct ?? 8}%, 估卖 ${Math.abs(Number(t.est_passive_flow_yi || 0)).toFixed(0)}亿)
+                ${t.action_badge ? `<span class="status-cell warn" style="margin-left:6px;">${_esc(t.action_badge)}</span>` : ''}
+                ${t.holder_advice ? `<div class="cell-sub" style="margin-top:2px;">${_esc(t.holder_advice)}</div>` : ''}
+              </div>`).join('')}
             </div>
           </div>`
         : '';
@@ -1267,6 +1291,25 @@ async function loadV2HkConnectRadar(forceRefresh = false) {
           </tr>`).join('')}</tbody>
         </table></div>
       ` : '<div class="cell-sub">暂无港股通多窗口实证对比缓存</div>';
+    }
+
+    const instBox = document.getElementById('v2InstParamStudyBody');
+    const inst = d.institutional_param_study || {};
+    const instRows = inst.rows || [];
+    if (instBox) {
+      instBox.innerHTML = instRows.length ? `
+        <div class="table-scroll"><table>
+          <thead>
+            <tr><th>实验编号与主题</th><th>最优方案</th><th>样本外核心实证表现</th><th>制度策略升级决策</th></tr>
+          </thead>
+          <tbody>${instRows.map(r => `<tr>
+            <td><strong>${_esc(r.exp_id)} · ${_esc(r.title)}</strong></td>
+            <td><span class="status-cell ok">${_esc(r.best_variant)}</span></td>
+            <td class="tnum">${_esc(r.metric_summary)}</td>
+            <td class="cell-sub">${_esc(r.vs_baseline)}</td>
+          </tr>`).join('')}</tbody>
+        </table></div>
+      ` : '<div class="cell-sub">暂无制度策略参数网格优化缓存（可通过服务端研究脚本生成）</div>';
     }
   } catch (e) {
     cBody.innerHTML = `<tr><td colspan="6" style="color:var(--danger-ink);">加载港股通雷达失败: ${_esc(e.message)}</td></tr>`;

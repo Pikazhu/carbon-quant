@@ -305,7 +305,9 @@ class STAR50ChiNextRebalanceStrategy(BaseQuantStrategy):
             worst_est = float(emp_idx.get("worst_cycle_pct") or -4.8)
             t_est = float(emp_idx.get("t_stat") or 2.1)
             hold_d = max(5, int(self.hub.count_trading_days_between(cutoff, reb_d) or 10))
+            td_to_reb = max(0, int(self.hub.count_trading_days_between(cutoff, reb_d)))
             e1_date = self.hub.shift_trading_days(reb_d, -1)
+            e2_date = self.hub.shift_trading_days(reb_d, -2)
 
             df_c = pd.DataFrame(cand_rows)
             for r in df_c.to_dict("records"):
@@ -327,15 +329,38 @@ class STAR50ChiNextRebalanceStrategy(BaseQuantStrategy):
                 q_score = round(float(np.clip(54.0 + ev_15d * 8.2 * cred, 12.0, 96.0)), 2)
                 cap_ann = round(((1.0 + max(-0.25, exp_ret / 100.0)) ** (252.0 / max(hold_d, 4)) - 1.0) * 100.0, 2)
 
-                # #39 differentiated harvest
-                if is_official and fid >= 0.85 and runup <= 0.08:
-                    harvest_mode = "E0_CLOSING_AUCTION_SNIPE"
-                    exit_d = reb_d
-                    peak_win = f"{reb_d[5:]} 14:57收盘集合竞价承接被动买盘卖出"
-                else:
+                # Empirically calibrated harvest (EXP 5: STAR50 peaks E-2~E-1 & reverses E-3->E-0 -0.76%; ChiNext benefits from +6%/-3% Two-Wave WR 81.2%)
+                twowave_note = ""
+                if idx_code == "000688":
                     harvest_mode = "E2_E1_FRONT_HARVEST"
-                    exit_d = e1_date if cutoff < e1_date else reb_d
-                    peak_win = f"{exit_d[5:]} 提前E-2~E-1逢高兑现（严禁留至{reb_d[5:]}之后）"
+                    exit_d = e2_date if cutoff < e2_date else e1_date
+                    peak_win = f"{exit_d[5:]} 提前E-2~E-1兑现（23期实证科创50于E-3→E-0反亏-0.76%，严禁留至{reb_d[5:]}之后）"
+                    dir_flag = "BUY" if (is_official and q_score >= 66.0 and exp_ret >= 0.8 and td_to_reb > 3) else "WATCH"
+                    ent_win = (
+                        f"⚠️ 【科创50已近E-0 (剩{td_to_reb}日)】23期实证最后3日平均-0.76%(胜率仅34.8%)，勿再追买"
+                        if (is_official and td_to_reb <= 3)
+                        else (
+                            f"🟢 【官宣确认·科创50季度调仓】公告后次日开盘建仓，提前于 {exit_d[5:]} (E-2~E-1) 兑现"
+                            if is_official
+                            else f"🟡 【科创50季度调仓预测候选】{ann_d} 公告后若入选再加大仓位"
+                        )
+                    )
+                else:
+                    twowave_note = "创业板指两波段优解(16期实证WR 81.2%, t=+3.73, NVA_O6=+1.46%)：冲高超额≥+6%可先止盈，E-3前回踩≥3%接回持至E-0"
+                    if is_official and fid >= 0.85 and runup <= 0.08:
+                        harvest_mode = "E0_CLOSING_AUCTION_SNIPE"
+                        exit_d = reb_d
+                        peak_win = f"{reb_d[5:]} 14:57收盘集合竞价承接被动买盘卖出（{twowave_note}）"
+                    else:
+                        harvest_mode = "E2_E1_FRONT_HARVEST"
+                        exit_d = e1_date if cutoff < e1_date else reb_d
+                        peak_win = f"{exit_d[5:]} 提前E-2~E-1或两波段兑现（{twowave_note}）"
+                    dir_flag = "BUY" if (is_official and q_score >= 66.0 and exp_ret >= 0.8) else "WATCH"
+                    ent_win = (
+                        f"🟢 【官宣确认·创业板指半年调仓】公告后次日开盘起逢低建仓至 {reb_d[5:]}"
+                        if is_official
+                        else f"🟡 【创业板指半年调仓预测候选】{ann_d} 公告后若入选再加大仓位"
+                    )
 
                 idx_label = "科创50季度调仓" if idx_code == "000688" else "创业板指半年调仓"
                 ev_type = "STAR50_QUARTERLY_ADD" if idx_code == "000688" else "CHINEXT_INDEX_ADD"
@@ -347,7 +372,7 @@ class STAR50ChiNextRebalanceStrategy(BaseQuantStrategy):
                         strategy_id=self.strategy_id,
                         index_code=idx_code,
                         event_type=ev_type,
-                        direction="BUY" if (is_official and q_score >= 66.0 and exp_ret >= 0.8) else "WATCH",
+                        direction=dir_flag,
                         consensus_tier="DEEP_CONSENSUS" if p_inc >= 0.85 else "NON_CONSENSUS_SWEET_SPOT",
                         quant_score=q_score,
                         inclusion_prob=round(p_inc, 3),
@@ -361,19 +386,15 @@ class STAR50ChiNextRebalanceStrategy(BaseQuantStrategy):
                         expected_return_pct=exp_ret,
                         capital_annualized_return_pct=cap_ann,
                         as_of_date=cutoff,
-                        entry_window=(
-                            f"🟢 【官宣确认·{idx_label}】公告后次日开盘起逢低建仓至 {reb_d[5:]}"
-                            if is_official
-                            else f"🟡 【{idx_label}预测候选】{ann_d} 公告后若入选再加大仓位"
-                        ),
+                        entry_window=ent_win,
                         sell_plan=SellPlan(
                             expected_peak_window=peak_win,
                             target_exit_date=exit_d,
                             expected_holding_days=hold_d,
-                            take_profit_pct=12.0,
+                            take_profit_pct=6.0 if idx_code == "399006" else 12.0,
                             stop_loss_pct=0.0,
-                            time_stop_rule=f"最迟于 {reb_d} (E-0) 收盘前清仓，不做机械价格止损；若 {ann_d} 未入选次日开盘无条件调出。",
-                            crowding_exit_rule="E-2~E-1 提前兑现或 E-0 14:57 收盘集合竞价一次了结。",
+                            time_stop_rule=f"最迟于 {exit_d} 收盘前清仓，不做机械价格止损；若 {ann_d} 未入选次日开盘无条件调出。",
+                            crowding_exit_rule=(twowave_note or "科创50务必于E-2~E-1提前兑现，严禁在E-3至E-0滞留。") + " E-0 14:57 收盘集合竞价一次了结。",
                         ),
                         factor_scores={"flow_impact_days": round(fid, 2), "inclusion_prob": round(p_inc * 100, 1)},
                         rationale=(
@@ -388,6 +409,7 @@ class STAR50ChiNextRebalanceStrategy(BaseQuantStrategy):
                             "effective_date": str(sched["effective_date"]),
                             "is_official_announced": is_official,
                             "harvest_mode": harvest_mode,
+                            "twowave_guidance": twowave_note,
                             "cross_index_flow_summary": str(r.get("cx_summary") or ""),
                             "empirical_win_rate_pct": wr_est,
                             "empirical_worst_period_pct": worst_est,
