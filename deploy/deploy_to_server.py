@@ -183,12 +183,19 @@ systemctl is-active quant-api.service quant-explorer.service
 """
     print(run_remote_bash(svc_sh), flush=True)
 
-    print("=== [6/6] Running remote pytest & verifying live HTTPS endpoints ===", flush=True)
+    print("=== [6/6] Running remote pytest, ensuring warm snapshots & verifying live HTTPS endpoints ===", flush=True)
     verify_sh = """
 set -euo pipefail
 cd /srv/quant/app
 /srv/quant/.venv/bin/python -m pytest tests/test_system_rigor.py -q
-curl -fsS http://127.0.0.1:8100/api/overview | python3 -c "import sys,json; d=json.load(sys.stdin); print('overview:', d['status'], 'cycle:', d['active_cycle']['cycle_id'], 'scorecards:', len(d.get('strategy_scorecard', [])), 'web_llm:', d.get('web_llm_enabled'))"
+/srv/quant/.venv/bin/python - << 'PY'
+from carbon_quant.api.snapshot_cache import warm_all_web_snapshots
+res = warm_all_web_snapshots(force_refresh=False, include_recommendations=False, trigger_reason="deploy_verify")
+print("warm_all_web_snapshots:", res["status"], "total_ms=", res["total_ms"])
+PY
+for ep in "/api/overview" "/api/portfolio/orders?force_refresh=false" "/api/portfolio/performance?force_refresh=false" "/api/signals/recommendations?selection_mode=active_champion&indices=000300%2C000905&enable_companion=true&llm_top_n=0&top_k=32&force_refresh=false" "/api/index/official-rebalance-flows?force_refresh=false" "/api/u3-multifactor/dashboard?top_n=5&strict_veto=false&force_refresh=false&include_intraday=true"; do
+    curl -fsS -o /dev/null -w "GET ${ep} -> HTTP %{http_code} in %{time_total}s\n" "http://127.0.0.1:8100${ep}"
+done
 curl -fsSI https://gupiao.maochudao.online/ | tr -d '\\r' | sed -n '1,5p'
 """
     print(run_remote_bash(verify_sh), flush=True)

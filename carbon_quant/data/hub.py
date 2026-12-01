@@ -78,6 +78,7 @@ class DataHub:
         self.db_path = self.settings.db_path
         self._db_lock = threading.RLock()
         self._quote_mem_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._official_flow_ledger_cache: Dict[Tuple[str, str, int], Tuple[float, Dict[str, Any]]] = {}
         self._weight_fetch_fail_until: Dict[str, float] = {}
         self.validator = DataCrossValidator(
             price_tol_pct=float(self.settings.raw.get("data", {}).get("cross_validate_price_tol_pct", 0.35)),
@@ -2308,6 +2309,7 @@ class DataHub:
         self,
         cycle_id: str,
         as_of_date: Optional[str] = None,
+        force_refresh: bool = False,
     ) -> Dict[str, Any]:
         """
         Computes comprehensive cross-index passive flow netting across all 13 major A-share
@@ -2322,6 +2324,16 @@ class DataHub:
         cyc = next((c for c in reg.get_csi_cycles(include_upcoming=True) if c.cycle_id == cycle_id), None)
         ref_d = (as_of_date or date.today().isoformat())[:10]
         events = self.get_official_rebalance_events(cycle_id)
+        cache_key = (str(cycle_id), ref_d, len(events))
+        if not force_refresh and as_of_date is None:
+            try:
+                sess = self.resolve_action_trading_context().get("market_session")
+            except Exception:
+                sess = "AFTER_HOURS"
+            ttl = 120.0 if sess in ("TRADING_AM", "LUNCH_BREAK", "TRADING_PM") else 1800.0
+            hit = self._official_flow_ledger_cache.get(cache_key)
+            if hit and (time.time() - hit[0]) <= ttl:
+                return hit[1]
         tracked_order = [
             "000300", "000688", "399006", "000510", "000905", "000852",
             "000016", "930050", "000010", "000903", "000009", "H30269", "000922",
@@ -2496,7 +2508,7 @@ class DataHub:
         top_outflows = sorted([r for r in all_recs if r["net_passive_flow_yi"] < 0], key=lambda x: (x["flow_impact_days"], x["net_passive_flow_yi"]))[:40]
         overlaps = sorted([r for r in all_recs if r["is_multi_index_overlap"]], key=lambda x: -abs(x["net_passive_flow_yi"]))
 
-        return {
+        res = {
             "status": "OK" if events else "EMPTY",
             "cycle_id": cycle_id,
             "announce_date": (cyc.announce_date if cyc else (events[0]["announce_date"] if events else "")),
@@ -2510,6 +2522,9 @@ class DataHub:
             "top_outflows": top_outflows,
             "by_code": by_code,
         }
+        if as_of_date is None:
+            self._official_flow_ledger_cache[cache_key] = (time.time(), res)
+        return res
 
     def get_active_index_deletion_shield(self, as_of_date: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
         """
@@ -2824,6 +2839,12 @@ class DataHub:
     # ── 7. Live Quotes with Short TTL Cache ──────────────────────────────────
     def get_live_quotes(self, codes: Iterable[str], is_index: bool = False) -> Dict[str, Dict[str, Any]]:
         ttl = float(self.settings.raw.get("data", {}).get("cache_ttl_quotes_sec", 30))
+        try:
+            sess = self.resolve_action_trading_context().get("market_session")
+            if sess not in ("PRE_OPEN", "TRADING_AM", "LUNCH_BREAK", "TRADING_PM"):
+                ttl = max(ttl, 900.0)
+        except Exception:
+            pass
         now = time.time()
         out: Dict[str, Dict[str, Any]] = {}
         missing: List[str] = []
@@ -2946,6 +2967,51 @@ class DataHub:
             return [dict(r) for r in rows]
         finally:
             conn.close()
+
+    def get_portfolio_revision_stamp(self) -> str:
+        """Fast (<0.5ms) SQLite revision stamp covering only portfolio/track tables."""
+        specs = (
+            ("portfolio_positions", "updated_at"),
+            ("portfolio_cash_locks", "created_at"),
+            ("autopilot_trades", "created_at"),
+            ("autopilot_nav_daily", "updated_at"),
+            ("strategy_track_positions", "updated_at"),
+            ("strategy_track_trades", "created_at"),
+            ("strategy_track_nav_daily", "updated_at"),
+        )
+        parts: List[str] = []
+        conn = self._connect()
+        try:
+            for tbl, col in specs:
+                try:
+                    row = conn.execute(f"SELECT COUNT(*), COALESCE(MAX({col}), '') FROM {tbl}").fetchone()
+                    parts.append(f"{row[0]}:{row[1]}" if row else "0:")
+                except Exception:
+                    parts.append("err")
+        finally:
+            conn.close()
+        return "|".join(parts)
+
+    def get_overview_revision_stamp(self) -> str:
+        """Fast (<0.5ms) SQLite revision stamp covering announcements, official events, active weights, and scorecards."""
+        parts: List[str] = []
+        conn = self._connect()
+        try:
+            queries = (
+                "SELECT COUNT(*), COALESCE(MAX(publish_date), '') FROM index_announcements",
+                "SELECT COUNT(*), COALESCE(MAX(fetched_at), '') FROM official_rebalance_events",
+                "SELECT COUNT(*), COALESCE(MAX(version_id), '') FROM model_weights WHERE is_active=1",
+                "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM strategy_scores",
+            )
+            for sql in queries:
+                try:
+                    row = conn.execute(sql).fetchone()
+                    parts.append(f"{row[0]}:{row[1]}" if row else "0:")
+                except Exception:
+                    parts.append("err")
+        finally:
+            conn.close()
+        return "|".join(parts)
 
     # ── 9. Per-Stock Score History Ledger (Score Trajectory & Change Audit) ──
     @staticmethod

@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from carbon_quant.api.snapshot_cache import warm_all_web_snapshots
 from carbon_quant.backtest.multi_strategy import MultiStrategyBacktester
 from carbon_quant.config import get_settings
 from carbon_quant.data import get_data_hub
@@ -120,6 +121,7 @@ def main() -> None:
     last_daily_sync_day = ""
     last_post_close_day = ""
     last_u3_slot_key = ""
+    last_warmed_action_date = ""
     tasks_done_session = 0
     t_session_start = time.time()
     since_scorecard = 0
@@ -127,15 +129,19 @@ def main() -> None:
     last_cached_weights_vid = ""
     last_pv_champ_mtime = 0.0
 
-    def _invalidate_static_snapshots() -> None:
-        sdir = hub.data_dir / "static_snapshots"
-        for k in ("portfolio_orders", "portfolio_performance", "overview"):
-            fp = sdir / f"{k}.json"
-            try:
-                if fp.exists():
-                    fp.unlink()
-            except Exception:
-                pass
+    def _rewarm_static_snapshots(force_refresh: bool = True) -> None:
+        try:
+            w_res = warm_all_web_snapshots(
+                force_refresh=force_refresh,
+                include_recommendations=False,
+                trigger_reason="explorer_rewarm",
+            )
+            print(
+                f"[CarbonQuant Snapshot Warmup] Warmed all web snapshots (force={force_refresh}, {w_res.get('total_ms', 0):.0f}ms)",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"[CarbonQuant Snapshot Warmup] Warning: {exc}", flush=True)
 
     def _maybe_refresh_key_checkpoints() -> None:
         """
@@ -169,7 +175,7 @@ def main() -> None:
             return
         last_u3_slot_key = slot_key
         # 1. Refresh Index Rebalance recommendation matrix at this key checkpoint
-        _maybe_refresh_rec_cache(force_reason=f"checkpoint_{slot.lower()}")
+        _maybe_refresh_rec_cache(force_reason=f"checkpoint_{slot.lower()}", rewarm_snapshots=False)
         # 2. Refresh All-Weather O6 live scores (intraday Tencent quotes only; zero CNINFO/EM spam)
         try:
             u3_strat = get_u3_midsmall_strategy()
@@ -180,7 +186,6 @@ def main() -> None:
                 allow_cninfo_live=False,
                 include_intraday=True,
             )
-            _invalidate_static_snapshots()
             print(
                 f"[CarbonQuant Key Checkpoint] slot={slot} U3 O6 refreshed "
                 f"(mode={dash.get('score_mode')}, as_of={dash.get('as_of_date')}, "
@@ -202,14 +207,14 @@ def main() -> None:
                         list(rec_bundle.get("recommendations") or [])
                     )
                     if settled:
-                        _invalidate_static_snapshots()
                         print(f"[CarbonQuant Autopilot] 15:15 3-track settled: {settled}", flush=True)
                 except Exception as exc:
                     print(f"[CarbonQuant Autopilot] 15:15 settlement warning: {exc}", flush=True)
         except Exception as exc:
             print(f"[CarbonQuant Key Checkpoint] slot={slot} U3 O6 warning: {exc}", flush=True)
+        _rewarm_static_snapshots(force_refresh=True)
 
-    def _maybe_refresh_rec_cache(force_reason: Optional[str] = None) -> None:
+    def _maybe_refresh_rec_cache(force_reason: Optional[str] = None, rewarm_snapshots: bool = True) -> None:
         nonlocal last_cache_refresh_ts, last_cached_weights_vid, last_pv_champ_mtime
         now_ts = time.time()
         age = now_ts - last_cache_refresh_ts
@@ -233,7 +238,6 @@ def main() -> None:
                 last_cache_refresh_ts = time.time()
                 last_cached_weights_vid = str((comp.get_active_weights() or {}).get("version_id", cur_vid))
                 last_pv_champ_mtime = cur_pv_mt
-                _invalidate_static_snapshots()
                 print(
                     f"[CarbonQuant Cache Scheduler] Refreshed {len(res['refreshed'])} views "
                     f"(reason={reason}, session={sess}, {res['total_ms']:.0f}ms, weights={last_cached_weights_vid})",
@@ -260,6 +264,8 @@ def main() -> None:
                             )
                     except Exception as exc:
                         print(f"[CarbonQuant Autopilot] Settlement warning: {exc}", flush=True)
+                if rewarm_snapshots:
+                    _rewarm_static_snapshots(force_refresh=True)
             except Exception as exc:
                 print(f"[CarbonQuant Cache Scheduler] Refresh warning: {exc}", flush=True)
 
@@ -295,7 +301,8 @@ def main() -> None:
             get_index_weight_monitor().get_weight_adjustment_radar(market_scope="ALL", force_refresh=False)
         except Exception as exc:
             print(f"[CarbonQuant Parallel Explorer] Weight radar warmup warning: {exc}", flush=True)
-        _maybe_refresh_rec_cache(force_reason="startup_warmup")
+        _maybe_refresh_rec_cache(force_reason="startup_warmup", rewarm_snapshots=True)
+        last_warmed_action_date = str(hub.resolve_action_trading_context().get("target_action_date") or "")
 
         while not _STOP:
             elapsed_min = max(0.05, (time.time() - t_session_start) / 60.0)
@@ -313,6 +320,10 @@ def main() -> None:
             bj_now = datetime.now(timezone.utc).astimezone(SHANGHAI_TZ)
             today_str = bj_now.strftime("%Y-%m-%d")
             t_ctx_loop = hub.resolve_action_trading_context()
+            cur_act_date = str(t_ctx_loop.get("target_action_date") or "")
+            if cur_act_date and cur_act_date != last_warmed_action_date:
+                _maybe_refresh_rec_cache(force_reason="action_date_rollover", rewarm_snapshots=True)
+                last_warmed_action_date = cur_act_date
             if (
                 t_ctx_loop["is_today_trading_day"]
                 and (bj_now.hour > 16 or (bj_now.hour == 16 and bj_now.minute >= 20))
@@ -352,9 +363,9 @@ def main() -> None:
                     except Exception as u3_exc:
                         print(f"[CarbonQuant Parallel Explorer] 16:20 Official EOD U3 O6 warning: {u3_exc}", flush=True)
                     last_daily_sync_day = today_str
-                    _invalidate_static_snapshots()
                     print(f"[CarbonQuant Parallel Explorer] Completed 16:20 official daily sync for {today_str} (BJ)", flush=True)
-                    _maybe_refresh_rec_cache(force_reason="post_close_1620_sync")
+                    _maybe_refresh_rec_cache(force_reason="post_close_1620_sync", rewarm_snapshots=True)
+                    last_warmed_action_date = str(hub.resolve_action_trading_context().get("target_action_date") or last_warmed_action_date)
                 except Exception as exc:
                     print(f"[CarbonQuant Parallel Explorer] Daily sync warning: {exc}", flush=True)
 

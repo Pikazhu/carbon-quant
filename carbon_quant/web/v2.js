@@ -9,6 +9,7 @@ let _v2U3Dash = null;
 let _v2U3TopN = 5;
 let _v2LedgerTrack = 'combined';
 let _v2ChartView = 'all';
+let _v2TabFetchedAt = {};
 
 const _esc = s => String(s || '')
   .replace(/&/g, '&amp;')
@@ -109,22 +110,38 @@ function switchV2Tab(tabId) {
   document.querySelectorAll('.tab-pane').forEach(p => {
     p.classList.toggle('active', p.id === tabId);
   });
+  const isFresh = (Date.now() - (_v2TabFetchedAt[tabId] || 0)) < 30000;
   if (tabId === 'tab-home') {
-    loadV2Orders(false);
-    loadV2Performance(false);
+    if (!isFresh || !_v2Orders || !_v2Perf) {
+      Promise.all([loadV2Orders(false), loadV2Performance(false)]).then(() => {
+        _v2TabFetchedAt['tab-home'] = Date.now();
+      });
+    }
   } else if (tabId === 'tab-index-rebal') {
-    loadV2Overview();
-    loadV2Recommendations(false);
-    loadV2OfficialFlows(false);
-    loadV2Accuracy(false);
+    if (!isFresh || !_v2Overview || !_v2Recs.length || !_v2OfficialFlows) {
+      Promise.all([
+        loadV2Overview(),
+        loadV2Recommendations(false),
+        loadV2OfficialFlows(false),
+        loadV2Accuracy(false),
+      ]).then(() => {
+        _v2TabFetchedAt['tab-index-rebal'] = Date.now();
+      });
+    }
     if (!_v2Perf) loadV2Performance(false);
     else renderV2PerfCharts(_v2Perf);
   } else if (tabId === 'tab-u3-o6') {
-    loadV2U3Dashboard(false);
+    if (!isFresh || !_v2U3Dash) {
+      loadV2U3Dashboard(false).then(() => {
+        _v2TabFetchedAt['tab-u3-o6'] = Date.now();
+      });
+    }
     if (!_v2Perf) loadV2Performance(false);
     else renderV2PerfCharts(_v2Perf);
   } else if (tabId === 'tab-ops') {
-    loadV2OpsTab(false);
+    if (!isFresh) {
+      loadV2OpsTab(false);
+    }
   }
   requestAnimationFrame(() => redrawAllV2Charts());
 }
@@ -1022,7 +1039,7 @@ async function loadV2Recommendations(forceRefresh = false) {
   const thProb = document.getElementById('v2ThIdxProb');
   if (!tbody) return;
   try {
-    const d = await apiJson(`/api/signals/recommendations?selection_mode=active_champion&indices=000300%2C000905%2C000852%2C000688%2C399006&enable_companion=true&llm_top_n=0&top_k=32&force_refresh=${forceRefresh ? 'true' : 'false'}`);
+    const d = await apiJson(`/api/signals/recommendations?selection_mode=active_champion&indices=000300%2C000905&enable_companion=true&llm_top_n=0&top_k=32&force_refresh=${forceRefresh ? 'true' : 'false'}`);
     _v2Recs = d.recommendations || [];
     const isOffConf = Boolean(d.is_official_confirmed);
     if (thProb) thProb.textContent = isOffConf ? '名单状态' : '纳入概率';
@@ -1616,12 +1633,18 @@ async function refreshAllV2() {
   const btn = document.getElementById('v2BtnRefresh');
   if (btn) { btn.disabled = true; btn.textContent = '重算评分中...'; }
   try {
+    _v2TabFetchedAt = {};
     await apiJson('/api/scores/refresh-all?include_intraday=true', { method: 'POST' });
     await Promise.all([
       loadV2Orders(true),
       loadV2Performance(true),
       loadV2U3Dashboard(false),
+      loadV2Overview(),
+      loadV2Recommendations(false),
     ]);
+    _v2TabFetchedAt['tab-home'] = Date.now();
+    _v2TabFetchedAt['tab-u3-o6'] = Date.now();
+    _v2TabFetchedAt['tab-index-rebal'] = Date.now();
     if (btn) { btn.disabled = false; btn.textContent = '刷新实时评分'; }
   } catch (e) {
     if (btn) { btn.disabled = false; btn.textContent = '刷新实时评分'; }
@@ -1635,7 +1658,7 @@ function toggleV2CninfoPopover() {
   pop.style.display = pop.style.display === 'block' ? 'none' : 'block';
 }
 
-async function loadV2OpsTab() {
+async function loadV2OpsTab(forceRefresh = false) {
   const strip = document.getElementById('v2DataFreshStrip');
   const tblBody = document.getElementById('v2DataTablesBody');
   const campBox = document.getElementById('v2CampaignBox');
@@ -1646,6 +1669,7 @@ async function loadV2OpsTab() {
       apiJson('/api/explorer/campaigns').catch(e => ({ error: e.message })),
       apiJson('/api/u3-multifactor/research-v2').catch(e => ({ error: e.message })),
     ]);
+    _v2TabFetchedAt['tab-ops'] = Date.now();
 
     if (strip && !fresh.error) {
       const lm = fresh.long_term_main_warehouse || {};
@@ -1772,5 +1796,16 @@ async function loadV2OpsTab() {
     loadV2Orders(false),
     loadV2Performance(false),
   ]);
-  loadV2U3Dashboard(false);
+  _v2TabFetchedAt['tab-home'] = Date.now();
+  // Silently pre-warm all remaining tabs in background so switching tabs renders instantaneously
+  Promise.allSettled([
+    loadV2U3Dashboard(false).then(() => { _v2TabFetchedAt['tab-u3-o6'] = Date.now(); }),
+    Promise.all([
+      loadV2Overview(),
+      loadV2Recommendations(false),
+      loadV2OfficialFlows(false),
+      loadV2Accuracy(false),
+    ]).then(() => { _v2TabFetchedAt['tab-index-rebal'] = Date.now(); }),
+    loadV2OpsTab(false),
+  ]);
 })();

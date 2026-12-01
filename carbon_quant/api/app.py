@@ -2,12 +2,11 @@ from __future__ import annotations
 
 import hmac
 import json
-import os
 import threading
 import time
 from datetime import date
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,6 +14,18 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from carbon_quant.api.snapshot_cache import (
+    build_accuracy_snapshot,
+    build_data_freshness_snapshot,
+    build_explorer_campaigns_snapshot,
+    build_official_flows_snapshot,
+    build_overview_snapshot,
+    build_portfolio_orders_snapshot,
+    build_portfolio_performance_snapshot,
+    build_u3_default_dashboard_snapshot,
+    get_snapshot_cache,
+    warm_all_web_snapshots,
+)
 from carbon_quant.backtest import IndexRebalanceBacktestEngine
 from carbon_quant.config import get_settings
 from carbon_quant.data import get_data_hub
@@ -27,72 +38,6 @@ from carbon_quant.strategies import CSIRebalanceStrategy, FuturesBasisCalendarSt
 from carbon_quant.universes import get_index_registry
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
-
-
-class _StaticSnapshotCache:
-    """
-    Ultra-fast RAM + disk static JSON snapshot store so normal page loads read pre-computed
-    static payloads in <5ms with ZERO live calculation wait.
-    """
-
-    def __init__(self, base_dir: Path) -> None:
-        self.base_dir = base_dir
-        self.base_dir.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
-        self._mem: Dict[str, Dict[str, Any]] = {}
-
-    def get_or_build(
-        self,
-        key: str,
-        tag: str,
-        builder: Callable[[], Dict[str, Any]],
-        max_age_sec: Optional[float] = None,
-        force_refresh: bool = False,
-    ) -> Dict[str, Any]:
-        now = time.time()
-        if not force_refresh:
-            with self._lock:
-                entry = self._mem.get(key)
-            if entry is None:
-                fp = self.base_dir / f"{key}.json"
-                if fp.exists():
-                    try:
-                        entry = json.loads(fp.read_text(encoding="utf-8"))
-                        with self._lock:
-                            self._mem[key] = entry
-                    except Exception:
-                        entry = None
-            if entry is not None:
-                e_tag = str(entry.get("_tag") or "")
-                e_ts = float(entry.get("_ts") or 0.0)
-                age_ok = (max_age_sec is None) or ((now - e_ts) <= max_age_sec)
-                if e_tag == tag and age_ok and isinstance(entry.get("data"), dict):
-                    return entry["data"]
-
-        data = builder()
-        wrapped = {"_tag": tag, "_ts": now, "data": data}
-        with self._lock:
-            self._mem[key] = wrapped
-        try:
-            fp = self.base_dir / f"{key}.json"
-            tmp = fp.with_suffix(".tmp")
-            tmp.write_text(json.dumps(wrapped, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(fp)
-        except Exception:
-            pass
-        return data
-
-    def invalidate(self, *keys: str) -> None:
-        with self._lock:
-            for k in keys:
-                self._mem.pop(k, None)
-        for k in keys:
-            fp = self.base_dir / f"{k}.json"
-            try:
-                if fp.exists():
-                    fp.unlink()
-            except Exception:
-                pass
 
 
 # ── Pydantic Request Schemas ─────────────────────────────────────────────────
@@ -237,32 +182,24 @@ def create_app() -> FastAPI:
     if WEB_DIR.exists():
         application.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
 
-    snap_cache = _StaticSnapshotCache(get_settings().data_dir / "static_snapshots")
+    snap_cache = get_snapshot_cache()
 
-    def _rec_cache_stamp() -> str:
-        hub = get_data_hub()
-        t_ctx = hub.resolve_action_trading_context()
-        rec_meta = hub.get_recommendation_cache("active_champion", "000300,000905", True, 28)
-        rec_ts = str((rec_meta or {}).get("generated_at") or "")
-        db_mtime = str(int(hub.db_path.stat().st_mtime)) if hub.db_path.exists() else "0"
-        try:
-            u3_cp = get_u3_midsmall_strategy().cache_path
-            u3_mtime = str(int(u3_cp.stat().st_mtime)) if u3_cp.exists() else "0"
-        except Exception:
-            u3_mtime = "0"
-        return f"v6|{t_ctx['target_action_date']}|{t_ctx['market_session']}|{rec_ts}|{db_mtime}|{u3_mtime}"
+    def _spawn_bg_warmup() -> None:
+        def _bg() -> None:
+            try:
+                warm_all_web_snapshots(
+                    force_refresh=False,
+                    include_recommendations=False,
+                    trigger_reason="api_startup_warmup",
+                )
+            except Exception:
+                pass
+
+        threading.Thread(target=_bg, daemon=True, name="static-snapshot-warmup").start()
 
     @application.on_event("startup")
     def _warmup_static_snapshots() -> None:
-        def _bg() -> None:
-            try:
-                api_overview(force_refresh=False)
-                api_portfolio_orders(force_refresh=False)
-                api_portfolio_performance(force_refresh=False)
-                api_prediction_accuracy(model_type="ensemble", force_refresh=False)
-            except Exception:
-                pass
-        threading.Thread(target=_bg, daemon=True, name="static-snapshot-warmup").start()
+        _spawn_bg_warmup()
 
     @application.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
     def serve_index() -> Any:
@@ -291,63 +228,7 @@ def create_app() -> FastAPI:
     # ── 1. System Overview & Calendar / ETF AUM ──────────────────────────────
     @application.get("/api/overview")
     def api_overview(force_refresh: bool = Query(default=False)) -> Dict[str, Any]:
-        hub = get_data_hub()
-        t_ctx = hub.resolve_action_trading_context()
-        db_mtime = str(int(hub.db_path.stat().st_mtime)) if hub.db_path.exists() else "0"
-        tag = f"{t_ctx['target_action_date']}|{t_ctx['market_session']}|{db_mtime}"
-
-        def _build() -> Dict[str, Any]:
-            reg = get_index_registry()
-            comp = get_composer()
-            exp = get_explorer_engine()
-            driver = get_llm_driver()
-
-            conn = hub._connect()
-            try:
-                anns = [
-                    dict(r)
-                    for r in conn.execute(
-                        "SELECT notice_id, publish_date, title, theme FROM index_announcements ORDER BY publish_date DESC LIMIT 8"
-                    ).fetchall()
-                ]
-            finally:
-                conn.close()
-
-            exp_brief = exp.get_status_and_leaderboard(limit=3)
-            act_cyc = reg.get_active_or_next_cycle(t_ctx["target_action_date"])
-            act_cyc["trading_days_to_announce"] = hub.count_trading_days_between(
-                t_ctx["target_action_date"], str(act_cyc.get("announce_date") or t_ctx["target_action_date"])
-            )
-            act_cyc["trading_days_to_rebalance_close"] = hub.count_trading_days_between(
-                t_ctx["target_action_date"], str(act_cyc.get("rebalance_close_date") or t_ctx["target_action_date"])
-            )
-            off_evs = hub.get_official_rebalance_events(str(act_cyc.get("cycle_id") or ""))
-            return {
-                "status": "OK",
-                "as_of_date": t_ctx["calendar_date"],
-                "trading_context": t_ctx,
-                "active_cycle": act_cyc,
-                "official_rebalance_summary": {
-                    "cycle_id": act_cyc.get("cycle_id"),
-                    "synced": len(off_evs) > 0,
-                    "total_events": len(off_evs),
-                },
-                "passive_etf_aum": hub.get_total_passive_aum_by_index(),
-                "active_weights": comp.get_active_weights(),
-                "strategy_scorecard": list(comp.get_strategy_scorecard().values()),
-                "storage": hub.storage_summary(),
-                "explorer_brief": exp_brief,
-                "web_llm_enabled": get_settings().enable_web_llm,
-                "llm_profiles": (
-                    driver.list_profiles()
-                    if get_settings().enable_web_llm
-                    else []
-                ),
-                "recent_announcements": anns,
-                "registered_indices": reg.list_indices(),
-            }
-
-        return snap_cache.get_or_build("overview", tag=tag, builder=_build, max_age_sec=120.0, force_refresh=force_refresh)
+        return build_overview_snapshot(snap_cache, force_refresh=force_refresh)
 
     @application.get("/api/universes")
     def api_universes() -> Dict[str, Any]:
@@ -424,7 +305,8 @@ def create_app() -> FastAPI:
     @application.post("/api/signals/cache/refresh", dependencies=[Depends(_require_admin_or_direct_local)])
     def api_recommendations_cache_refresh() -> Dict[str, Any]:
         res = get_composer().refresh_recommendation_cache_matrix(trigger_reason="manual_api_refresh")
-        snap_cache.invalidate("portfolio_orders", "portfolio_performance", "overview")
+        snap_cache.invalidate("portfolio_orders", "portfolio_performance", "overview", "u3_dashboard_top5")
+        _spawn_bg_warmup()
         return res
 
     @application.post("/api/scores/refresh-all")
@@ -448,7 +330,8 @@ def create_app() -> FastAPI:
             top_n=5,
             include_intraday=include_intraday,
         )
-        snap_cache.invalidate("portfolio_orders", "portfolio_performance", "overview")
+        snap_cache.invalidate("portfolio_orders", "portfolio_performance", "overview", "u3_dashboard_top5")
+        _spawn_bg_warmup()
         status = get_portfolio_order_engine()._build_score_refresh_status(u3_dashboard=u3_dash)
         return {
             "status": "OK",
@@ -491,17 +374,7 @@ def create_app() -> FastAPI:
         cycle_id: Optional[str] = Query(default=None),
         force_refresh: bool = Query(default=False),
     ) -> Dict[str, Any]:
-        hub = get_data_hub()
-        t_ctx = hub.resolve_action_trading_context()
-        cid = cycle_id or str(get_index_registry().get_active_or_next_cycle(t_ctx["target_action_date"])["cycle_id"])
-        tag = f"v1|{cid}|{t_ctx['target_action_date']}"
-        return snap_cache.get_or_build(
-            f"official_flows_{cid}",
-            tag=tag,
-            builder=lambda: hub.compute_official_cross_index_flow_ledger(cid),
-            max_age_sec=900.0,
-            force_refresh=force_refresh,
-        )
+        return build_official_flows_snapshot(snap_cache, cycle_id=cycle_id, force_refresh=force_refresh)
 
     @application.post("/api/index/sync-official-rebalance", dependencies=[Depends(_require_admin_or_direct_local)])
     def api_sync_official_rebalance(cycle_id: Optional[str] = Query(default=None)) -> Dict[str, Any]:
@@ -517,7 +390,8 @@ def create_app() -> FastAPI:
             except Exception:
                 pass
             get_composer().refresh_recommendation_cache_matrix(trigger_reason="official_announcement_synced")
-            snap_cache.invalidate("portfolio_orders", "portfolio_performance", "overview", f"official_flows_{cid}")
+            snap_cache.invalidate("portfolio_orders", "portfolio_performance", "overview", f"official_flows_{cid}", "accuracy_ensemble")
+            _spawn_bg_warmup()
         return res
 
     @application.get("/api/signals/accuracy")
@@ -525,16 +399,7 @@ def create_app() -> FastAPI:
         model_type: str = Query(default="ensemble"),
         force_refresh: bool = Query(default=False),
     ) -> Dict[str, Any]:
-        hub = get_data_hub()
-        t_ctx = hub.resolve_action_trading_context()
-        tag = f"{model_type}|{t_ctx['target_action_date']}"
-
-        def _build() -> Dict[str, Any]:
-            strat = CSIRebalanceStrategy(hub, get_index_registry())
-            acc = strat.evaluate_walk_forward_accuracy(model_type=model_type)
-            return {k: v.to_dict() for k, v in acc.items()}
-
-        return snap_cache.get_or_build(f"accuracy_{model_type}", tag=tag, builder=_build, max_age_sec=86400.0, force_refresh=force_refresh)
+        return build_accuracy_snapshot(snap_cache, model_type=model_type, force_refresh=force_refresh)
 
     # ── 3. Rigorous Backtest, Verdict & Promotion ────────────────────────────
     @application.post("/api/backtest/run", dependencies=[Depends(_require_admin_or_direct_local)])
@@ -640,48 +505,11 @@ def create_app() -> FastAPI:
     # ── 5. Single-Account Actionable Order Sheet, Futures & Weight Radar ─────
     @application.get("/api/portfolio/orders")
     def api_portfolio_orders(force_refresh: bool = Query(default=False)) -> Dict[str, Any]:
-        tag = _rec_cache_stamp()
-
-        def _build() -> Dict[str, Any]:
-            rec_bundle = get_composer().get_recommendations_cached(
-                selection_mode="active_champion",
-                enable_companion_strategies=True,
-                enable_llm_semantic_top_n=0,
-                top_k=28,
-                target_indices=("000300", "000905"),
-                force_refresh=False,
-            )
-            recs = list(rec_bundle.get("recommendations") or [])
-            return get_portfolio_order_engine().build_daily_order_sheet(recs)
-
-        return snap_cache.get_or_build("portfolio_orders", tag=tag, builder=_build, max_age_sec=None, force_refresh=force_refresh)
+        return build_portfolio_orders_snapshot(snap_cache, force_refresh=force_refresh)
 
     @application.get("/api/portfolio/performance")
     def api_portfolio_performance(force_refresh: bool = Query(default=False)) -> Dict[str, Any]:
-        hub = get_data_hub()
-        t_ctx = hub.resolve_action_trading_context()
-        tag = _rec_cache_stamp()
-        is_trading = t_ctx["market_session"] in ("TRADING_AM", "TRADING_PM")
-
-        def _build() -> Dict[str, Any]:
-            rec_bundle = get_composer().get_recommendations_cached(
-                selection_mode="active_champion",
-                enable_companion_strategies=True,
-                enable_llm_semantic_top_n=0,
-                top_k=28,
-                target_indices=("000300", "000905"),
-                force_refresh=False,
-            )
-            recs = list(rec_bundle.get("recommendations") or [])
-            return get_portfolio_order_engine().get_autopilot_performance(recommendations=recs)
-
-        return snap_cache.get_or_build(
-            "portfolio_performance",
-            tag=tag,
-            builder=_build,
-            max_age_sec=(60.0 if is_trading else None),
-            force_refresh=force_refresh,
-        )
+        return build_portfolio_performance_snapshot(snap_cache, force_refresh=force_refresh)
 
     @application.post("/api/portfolio/orders/apply", dependencies=[Depends(_require_admin_or_direct_local)])
     def api_portfolio_orders_apply() -> Dict[str, Any]:
@@ -697,7 +525,7 @@ def create_app() -> FastAPI:
         eng = get_portfolio_order_engine()
         sheet = eng.build_daily_order_sheet(recs)
         eng.apply_order_sheet(sheet)
-        snap_cache.invalidate("portfolio_orders", "portfolio_performance")
+        snap_cache.invalidate("portfolio_orders", "portfolio_performance", "u3_dashboard_top5")
         return api_portfolio_orders(force_refresh=True)
 
     @application.post("/api/portfolio/positions", dependencies=[Depends(_require_admin_or_direct_local)])
@@ -714,21 +542,21 @@ def create_app() -> FastAPI:
             planned_exit_date=req.planned_exit_date,
             notes=req.notes,
         )
-        snap_cache.invalidate("portfolio_orders", "portfolio_performance")
+        snap_cache.invalidate("portfolio_orders", "portfolio_performance", "u3_dashboard_top5")
         return api_portfolio_orders(force_refresh=True)
 
     @application.delete("/api/portfolio/positions/{code}", dependencies=[Depends(_require_admin_or_direct_local)])
     def api_portfolio_position_delete(code: str) -> Dict[str, Any]:
         eng = get_portfolio_order_engine()
         eng.remove_position(code)
-        snap_cache.invalidate("portfolio_orders", "portfolio_performance")
+        snap_cache.invalidate("portfolio_orders", "portfolio_performance", "u3_dashboard_top5")
         return api_portfolio_orders(force_refresh=True)
 
     @application.post("/api/portfolio/reset", dependencies=[Depends(_require_admin_or_direct_local)])
     def api_portfolio_reset() -> Dict[str, Any]:
         eng = get_portfolio_order_engine()
         eng.reset_portfolio()
-        snap_cache.invalidate("portfolio_orders", "portfolio_performance")
+        snap_cache.invalidate("portfolio_orders", "portfolio_performance", "u3_dashboard_top5")
         return api_portfolio_orders(force_refresh=True)
 
     @application.get("/api/futures/dashboard")
@@ -778,32 +606,11 @@ def create_app() -> FastAPI:
 
     @application.get("/api/explorer/campaigns")
     def api_explorer_campaigns() -> Dict[str, Any]:
-        return get_explorer_engine().get_campaign_progress()
+        return build_explorer_campaigns_snapshot(snap_cache)
 
     @application.get("/api/data/freshness")
     def api_data_freshness() -> Dict[str, Any]:
-        hub = get_data_hub()
-        fresh = hub.get_warehouse_freshness_report()
-        basic_cnt = 0
-        try:
-            sb = hub.get_var_stock_basic()
-            basic_cnt = int(len(sb))
-        except Exception:
-            basic_cnt = 0
-        return {
-            **fresh,
-            "long_term_main_warehouse": {
-                "label": "长期历史主仓（2015–至今 · 12年复权日线/财务/股本/PIT成分）",
-                "stocks_count": basic_cnt or 5544,
-                "span": "2015-01-01 ~ 至今",
-            },
-            "short_term_tdx_warehouse": {
-                "label": "短期日截面同步（通达信盘后日线+东财12项PIT事件表）",
-                "latest_tdx_date": fresh.get("ref_date"),
-                "stale_count": len(fresh.get("stale_tables") or []),
-                "empty_count": len(fresh.get("empty_tables") or []),
-            },
-        }
+        return build_data_freshness_snapshot(snap_cache)
 
     @application.get("/api/u3-multifactor/research-v2")
     def api_u3_research_v2() -> Dict[str, Any]:
@@ -896,6 +703,11 @@ def create_app() -> FastAPI:
         strict_veto: bool = Query(default=False),
         include_intraday: bool = Query(default=True),
     ) -> Dict[str, Any]:
+        if force_refresh:
+            snap_cache.invalidate("portfolio_orders", "portfolio_performance", "u3_dashboard_top5")
+        if as_of_date is None and top_n == 5 and not strict_veto and include_intraday:
+            return build_u3_default_dashboard_snapshot(snap_cache, force_refresh=force_refresh, recompute_u3=force_refresh)
+
         strat = get_u3_midsmall_strategy()
         raw_dash = strat.compute_live_dashboard(
             as_of_date=as_of_date,
@@ -904,8 +716,6 @@ def create_app() -> FastAPI:
             strict_veto=strict_veto,
             include_intraday=include_intraday,
         )
-        if force_refresh:
-            snap_cache.invalidate("portfolio_orders", "portfolio_performance")
 
         # Attach live Daily Opportunistic Rotation Advisor evaluated against standalone `u3_all_weather` holdings
         out = {k: v for k, v in raw_dash.items() if k != "ranked_scores_map"}
@@ -932,7 +742,8 @@ def create_app() -> FastAPI:
         strat = get_u3_midsmall_strategy()
         meta = strat.fit_and_save_bundle(n_threads=2)
         dash = strat.compute_live_dashboard(force_refresh=True, include_intraday=True)
-        snap_cache.invalidate("portfolio_orders", "portfolio_performance")
+        snap_cache.invalidate("portfolio_orders", "portfolio_performance", "u3_dashboard_top5")
+        _spawn_bg_warmup()
         return {"status": "REFITTED", "model_meta": meta, "as_of_date": dash.get("as_of_date"), "top_n": dash.get("top_n")}
 
     # ── 8. Multi-Source Data Warehouse & Cross-Validation Audit ──────────────

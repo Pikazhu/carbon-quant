@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -11,10 +12,28 @@ SHANGHAI_TZ = timezone(timedelta(hours=8))
 
 # Core default views pre-computed in background by `quant-explorer.service` so web visits load in <20ms!
 DEFAULT_PRECOMPUTED_CACHE_PROFILES: Tuple[Tuple[str, Tuple[str, ...], bool, int], ...] = (
-    ("active_champion", ("000300", "000905"), True, 28),
-    ("non_consensus_roce", ("000300", "000905"), True, 28),
-    ("balanced", ("000300", "000905"), True, 28),
+    ("active_champion", ("000300", "000905"), True, 40),
+    ("non_consensus_roce", ("000300", "000905"), True, 40),
+    ("balanced", ("000300", "000905"), True, 40),
 )
+
+# Indices supplied exclusively by companion strategies (`star50_chinext_rebal` / `csi1000_rebalance_flow`);
+# `CSIRebalanceStrategy.generate_cycle_signals()` ignores them, so canonicalizing prevents duplicate cache keys.
+COMPANION_ONLY_REBAL_INDICES = frozenset({"000852", "000688", "399006"})
+
+
+def canonicalize_rebalance_indices(
+    target_indices: Tuple[str, ...],
+    enable_companion_strategies: bool,
+) -> Tuple[str, ...]:
+    dedup = tuple(dict.fromkeys(str(x).strip() for x in target_indices if str(x).strip()))
+    if not dedup:
+        return ("000300", "000905")
+    if enable_companion_strategies:
+        core = tuple(x for x in dedup if x not in COMPANION_ONLY_REBAL_INDICES)
+        if core:
+            return core
+    return dedup
 
 
 def get_shanghai_market_session(
@@ -327,6 +346,9 @@ class MultiStrategyComposer:
         self.buyback_strat = ShareBuybackEventStrategy(self.hub)
         self.semantic_strat = LLMSemanticCatalystStrategy(self.hub)
         self.risk_overlay = EmpiricalRiskPenaltyEngine(self.hub)
+        self._rec_lock_guard = threading.Lock()
+        self._rec_key_locks: Dict[str, threading.Lock] = {}
+        self._rec_revalidating: set[str] = set()
 
     def get_strategy_scorecard(self) -> Dict[str, Dict[str, Any]]:
         """Returns merged empirical scorecard (SQLite explorer-verified overrides baseline defaults)."""
@@ -1322,6 +1344,104 @@ class MultiStrategyComposer:
             "cost_note": "交易费率已按实盘校准：万1佣金(双边0.02%) + 千0.5卖印花税(0.05%) + 过户费(0.002%) = 双边显性仅 0.072%（百万元来回约720元）；回测另加轻滑点按0.15%~0.22%保守扣费。",
         }
 
+    def _get_rec_key_lock(self, key: str) -> threading.Lock:
+        with self._rec_lock_guard:
+            lk = self._rec_key_locks.get(key)
+            if lk is None:
+                lk = threading.Lock()
+                self._rec_key_locks[key] = lk
+            return lk
+
+    def _evaluate_rec_cache_entry(
+        self,
+        cached: Optional[Dict[str, Any]],
+        cur_vid: str,
+        now_utc: datetime,
+        live_t_ctx: Dict[str, Any],
+    ) -> Tuple[bool, bool, float]:
+        if not cached or not isinstance(cached.get("payload"), dict):
+            return False, True, 99999.0
+        payload = cached["payload"]
+        recs_raw = payload.get("recommendations") or []
+        if not recs_raw:
+            return False, True, 99999.0
+        gen_iso = str(cached.get("generated_at", ""))
+        try:
+            age_sec = max(0.0, (now_utc - datetime.fromisoformat(gen_iso)).total_seconds())
+        except Exception:
+            age_sec = 99999.0
+        cached_td = str(((payload.get("trading_context") or {}).get("target_action_date")) or "")[:10]
+        cached_vid = str(cached.get("weights_version_id") or "")
+        try:
+            cyc_c = self.rebalance_strat.registry.get_active_or_next_cycle(live_t_ctx["target_action_date"])
+            cur_off_cnt = len(self.hub.get_official_rebalance_events(str(cyc_c.get("cycle_id") or "")))
+        except Exception:
+            cur_off_cnt = -1
+        cached_off_cnt = int(payload.get("official_events_count", -1))
+        is_live = live_t_ctx.get("market_session") in ("TRADING_AM", "LUNCH_BREAK", "TRADING_PM")
+        age_stale = (age_sec > 14400.0) if is_live else False
+        cache_stale = (
+            age_stale
+            or (bool(cached_td) and cached_td != str(live_t_ctx["target_action_date"])[:10])
+            or (bool(cur_vid) and bool(cached_vid) and cached_vid != cur_vid)
+            or (cur_off_cnt >= 0 and cached_off_cnt >= 0 and cur_off_cnt != cached_off_cnt)
+        )
+        return True, cache_stale, age_sec
+
+    def _hydrate_cached_payload(
+        self,
+        cached: Dict[str, Any],
+        top_k: int,
+        live_t_ctx: Dict[str, Any],
+        cur_vid: str,
+        now_utc: datetime,
+        age_sec: float,
+        stale_revalidating: bool = False,
+    ) -> Dict[str, Any]:
+        payload = dict(cached["payload"])
+        all_cached_recs = list(payload.get("recommendations") or [])
+        held_active_codes = self._collect_active_held_codes()
+        recs = self._slice_preserving_held(all_cached_recs, top_k, held_active_codes)
+        try:
+            tr_map = self.hub.get_score_history_batch("index_rebalance", [r["code"] for r in recs])
+            for row in recs:
+                if str(row["code"]).upper() in tr_map:
+                    row["score_trend"] = tr_map[str(row["code"]).upper()]
+        except Exception:
+            pass
+        payload["recommendations"] = recs
+        payload["is_official_confirmed"] = any(
+            bool(r.get("is_official_confirmed")) or bool((r.get("extra") or {}).get("is_official_announced"))
+            for r in all_cached_recs
+        )
+        # Always attach latest lightweight strategy scorecard + LIVE trading_context & daily playbook
+        # so the action card flips IMMEDIATELY at 15:00 BJ close or on holidays without cache staleness!
+        payload["strategy_scorecard"] = list(self.get_strategy_scorecard().values())
+        payload["trading_context"] = live_t_ctx
+        payload["daily_action_playbook"] = self._build_daily_action_playbook(all_cached_recs, now_utc=now_utc)
+        gen_iso = str(cached.get("generated_at", ""))
+        gen_bj = ""
+        if gen_iso:
+            try:
+                gen_bj = datetime.fromisoformat(gen_iso).astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M:%S")
+            except Exception:
+                gen_bj = gen_iso[:19]
+        payload["cache_meta"] = {
+            "cache_hit": True,
+            "stale_revalidating": stale_revalidating,
+            "cache_key": cached["cache_key"],
+            "generated_at": gen_iso,
+            "generated_at_bj": gen_bj,
+            "age_sec": round(age_sec, 1),
+            "trigger_reason": cached.get("trigger_reason", "background_cache"),
+            "market_session": live_t_ctx["market_session"],
+            "weights_version_id": cached.get("weights_version_id", ""),
+            "weights_synced": cached.get("weights_version_id") == cur_vid,
+            "compute_ms": cached.get("compute_ms", 0.0),
+            "policy": "交易日统一在 10:30 / 11:35 / 14:30 / 15:15 / 16:20 关键节点刷新，节假日零轮询，支持随时手动点「立即重算」",
+        }
+        return payload
+
     def get_recommendations_cached(
         self,
         selection_mode: str = "active_champion",
@@ -1333,159 +1453,156 @@ class MultiStrategyComposer:
         trigger_reason: str = "on_demand_cache_miss",
     ) -> Dict[str, Any]:
         """
-        Cache-First Instant Read Architecture:
+        Cache-First Instant Read Architecture with Stale-While-Revalidate (SWR):
           - Normal web visits (`force_refresh=False`, `llm_top_n=0`) read directly from SQLite
             `recommendation_cache` in <20ms with ZERO blocking computation!
-          - Background `quant-explorer.service` refreshes cached snapshots automatically according to:
-              1) Startup warmup
-              2) Trading-hours 10-min refresh (09:25-11:35 / 13:00-15:10 Asia/Shanghai)
-              3) Post-close full refresh after daily CSIndex/ETF/bar sync
-              4) Event-driven refresh on `model_weights` / `strategy_scores` updates (15-min debounce)
-              5) Off-hours/weekend idle preservation (zero wasted CPU)
+          - During closed market sessions, healthy cached recommendations never expire solely on wall-clock age.
+          - When a cached entry is usable but stale (e.g. session rollover or weights update), SWR returns
+            the cached payload immediately while a single background thread refreshes it.
         """
-        indices_key = ",".join(target_indices)
+        eff_indices = canonicalize_rebalance_indices(target_indices, enable_companion_strategies)
+        indices_key = ",".join(eff_indices)
         cur_w = self.get_active_weights()
         cur_vid = str(cur_w.get("version_id", ""))
         now_utc = datetime.now(timezone.utc)
+        rec_lock_key = f"{selection_mode}|{indices_key}|{1 if enable_companion_strategies else 0}"
 
         if not force_refresh and enable_llm_semantic_top_n == 0:
             cached = self.hub.get_recommendation_cache(selection_mode, indices_key, enable_companion_strategies, top_k)
+            used_smaller_topk_fallback = False
+            if cached is None and top_k > 1:
+                cached = self.hub.get_recommendation_cache(selection_mode, indices_key, enable_companion_strategies, 1)
+                used_smaller_topk_fallback = cached is not None
             live_t_ctx = self.hub.resolve_action_trading_context(now_utc=now_utc)
-            if cached and isinstance(cached.get("payload"), dict):
-                payload = dict(cached["payload"])
-                gen_iso = str(cached.get("generated_at", ""))
-                try:
-                    age_sec = max(0.0, (now_utc - datetime.fromisoformat(gen_iso)).total_seconds())
-                except Exception:
-                    age_sec = 99999.0
-                cached_td = str(((payload.get("trading_context") or {}).get("target_action_date")) or "")[:10]
-                cached_vid = str(cached.get("weights_version_id") or "")
-                # Also detect official announce list changes (#04)
-                try:
-                    cyc_c = self.rebalance_strat.registry.get_active_or_next_cycle(live_t_ctx["target_action_date"])
-                    cur_off_cnt = len(self.hub.get_official_rebalance_events(str(cyc_c.get("cycle_id") or "")))
-                except Exception:
-                    cur_off_cnt = -1
-                cached_off_cnt = int(payload.get("official_events_count", -1))
-                cache_stale = (
-                    age_sec > 14400.0
-                    or (cached_td and cached_td != str(live_t_ctx["target_action_date"])[:10])
-                    or (cur_vid and cached_vid and cached_vid != cur_vid)
-                    or (cur_off_cnt >= 0 and cached_off_cnt >= 0 and cur_off_cnt != cached_off_cnt)
-                )
-            else:
+            usable, cache_stale, age_sec = self._evaluate_rec_cache_entry(cached, cur_vid, now_utc, live_t_ctx)
+            if used_smaller_topk_fallback:
                 cache_stale = True
-            if not cache_stale and cached and isinstance(cached.get("payload"), dict):
-                payload = dict(cached["payload"])
-                all_cached_recs = list(payload.get("recommendations") or [])
-                held_active_codes = self._collect_active_held_codes()
-                recs = self._slice_preserving_held(all_cached_recs, top_k, held_active_codes)
-                try:
-                    tr_map = self.hub.get_score_history_batch("index_rebalance", [r["code"] for r in recs])
-                    for row in recs:
-                        if str(row["code"]).upper() in tr_map:
-                            row["score_trend"] = tr_map[str(row["code"]).upper()]
-                except Exception:
-                    pass
-                payload["recommendations"] = recs
-                payload["is_official_confirmed"] = any(bool(r.get("is_official_confirmed")) or bool((r.get("extra") or {}).get("is_official_announced")) for r in all_cached_recs)
-                # Always attach latest lightweight strategy scorecard + LIVE trading_context & daily playbook
-                # so the action card flips IMMEDIATELY at 15:00 BJ close or on holidays without cache staleness!
-                payload["strategy_scorecard"] = list(self.get_strategy_scorecard().values())
-                live_t_ctx = self.hub.resolve_action_trading_context(now_utc=now_utc)
-                payload["trading_context"] = live_t_ctx
-                payload["daily_action_playbook"] = self._build_daily_action_playbook(all_cached_recs, now_utc=now_utc)
-                gen_iso = str(cached.get("generated_at", ""))
-                age_sec = 0.0
-                try:
-                    age_sec = max(0.0, (now_utc - datetime.fromisoformat(gen_iso)).total_seconds())
-                except Exception:
-                    age_sec = 0.0
-                payload["cache_meta"] = {
-                    "cache_hit": True,
-                    "cache_key": cached["cache_key"],
-                    "generated_at": gen_iso,
-                    "generated_at_bj": datetime.fromisoformat(gen_iso).astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M:%S")
-                    if gen_iso
-                    else "",
-                    "age_sec": round(age_sec, 1),
-                    "trigger_reason": cached.get("trigger_reason", "background_cache"),
-                    "market_session": live_t_ctx["market_session"],
-                    "weights_version_id": cached.get("weights_version_id", ""),
-                    "weights_synced": cached.get("weights_version_id") == cur_vid,
-                    "compute_ms": cached.get("compute_ms", 0.0),
-                    "policy": "交易日统一在 10:30 / 11:35 / 14:30 / 15:15 / 16:20 关键节点刷新，节假日零轮询，支持随时手动点「立即重算」",
-                }
-                return payload
-
-        t0 = time.perf_counter()
-        res = self.build_recommendations(
-            selection_mode=selection_mode,
-            enable_companion_strategies=enable_companion_strategies,
-            enable_llm_semantic_top_n=enable_llm_semantic_top_n,
-            top_k=max(top_k, 28) if enable_llm_semantic_top_n == 0 else top_k,
-            target_indices=target_indices,
-        )
-        comp_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-        sess = get_shanghai_market_session(now_utc)
-        res_vid = str((res.get("weights_info") or {}).get("version_id", cur_vid))
-        try:
-            cyc_s = self.rebalance_strat.registry.get_active_or_next_cycle(t_ctx_save := self.hub.resolve_action_trading_context(now_utc=now_utc)["target_action_date"])
-            res["official_events_count"] = len(self.hub.get_official_rebalance_events(str(cyc_s.get("cycle_id") or "")))
-        except Exception:
-            res["official_events_count"] = 0
-
-        cache_preserved_last_good = False
-        if enable_llm_semantic_top_n == 0:
-            recs_all = list(res.get("recommendations") or [])
-            scores_finite = all(math.isfinite(float(x.get("final_score", 0.0))) for x in recs_all)
-            existing_good = self.hub.get_recommendation_cache(selection_mode, indices_key, enable_companion_strategies, top_k)
-            min_healthy_rows = 5 if existing_good is not None else 1
-            # Guard 4: Zero-Poisoning Cache Guard — NEVER overwrite a healthy cache with an empty/degraded result!
-            if len(recs_all) >= min_healthy_rows and scores_finite:
-                meta_saved = self.hub.upsert_recommendation_cache(
-                    selection_mode=selection_mode,
-                    indices_key=indices_key,
-                    enable_companion=enable_companion_strategies,
-                    top_k=max(top_k, 28),
-                    weights_version_id=res_vid,
-                    trigger_reason="manual_force_refresh" if force_refresh else trigger_reason,
-                    market_session=sess,
-                    compute_ms=comp_ms,
-                    payload=res,
+            if usable and cached is not None:
+                if cache_stale:
+                    should_spawn = False
+                    with self._rec_lock_guard:
+                        if rec_lock_key not in self._rec_revalidating:
+                            self._rec_revalidating.add(rec_lock_key)
+                            should_spawn = True
+                    if should_spawn:
+                        def _bg_swr() -> None:
+                            try:
+                                self.get_recommendations_cached(
+                                    selection_mode=selection_mode,
+                                    enable_companion_strategies=enable_companion_strategies,
+                                    enable_llm_semantic_top_n=0,
+                                    top_k=max(top_k, 40),
+                                    target_indices=eff_indices,
+                                    force_refresh=True,
+                                    trigger_reason="swr_background_refresh",
+                                )
+                            except Exception:
+                                pass
+                            finally:
+                                with self._rec_lock_guard:
+                                    self._rec_revalidating.discard(rec_lock_key)
+                        threading.Thread(target=_bg_swr, daemon=True, name=f"rec-swr-{selection_mode}").start()
+                return self._hydrate_cached_payload(
+                    cached,
+                    top_k=top_k,
+                    live_t_ctx=live_t_ctx,
+                    cur_vid=cur_vid,
+                    now_utc=now_utc,
+                    age_sec=age_sec,
+                    stale_revalidating=cache_stale,
                 )
-                gen_iso = meta_saved["generated_at"]
-            elif existing_good and isinstance(existing_good.get("payload"), dict):
-                # Preserve previous healthy cache snapshot on transient upstream data hiccup!
-                cache_preserved_last_good = True
-                res = dict(existing_good["payload"])
-                gen_iso = str(existing_good.get("generated_at", datetime.now(timezone.utc).isoformat()))
+
+        def _compute_and_store() -> Dict[str, Any]:
+            if not force_refresh and enable_llm_semantic_top_n == 0:
+                cached2 = self.hub.get_recommendation_cache(selection_mode, indices_key, enable_companion_strategies, top_k)
+                live_t_ctx2 = self.hub.resolve_action_trading_context(now_utc=datetime.now(timezone.utc))
+                usable2, stale2, age2 = self._evaluate_rec_cache_entry(cached2, cur_vid, datetime.now(timezone.utc), live_t_ctx2)
+                if usable2 and not stale2 and cached2 is not None:
+                    return self._hydrate_cached_payload(
+                        cached2,
+                        top_k=top_k,
+                        live_t_ctx=live_t_ctx2,
+                        cur_vid=cur_vid,
+                        now_utc=datetime.now(timezone.utc),
+                        age_sec=age2,
+                        stale_revalidating=False,
+                    )
+
+            t0 = time.perf_counter()
+            store_k = max(top_k, 40)
+            res = self.build_recommendations(
+                selection_mode=selection_mode,
+                enable_companion_strategies=enable_companion_strategies,
+                enable_llm_semantic_top_n=enable_llm_semantic_top_n,
+                top_k=store_k if enable_llm_semantic_top_n == 0 else top_k,
+                target_indices=eff_indices,
+            )
+            comp_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            sess = get_shanghai_market_session(now_utc)
+            res_vid = str((res.get("weights_info") or {}).get("version_id", cur_vid))
+            try:
+                t_ctx_save = self.hub.resolve_action_trading_context(now_utc=now_utc)["target_action_date"]
+                cyc_s = self.rebalance_strat.registry.get_active_or_next_cycle(t_ctx_save)
+                res["official_events_count"] = len(self.hub.get_official_rebalance_events(str(cyc_s.get("cycle_id") or "")))
+            except Exception:
+                res["official_events_count"] = 0
+
+            cache_preserved_last_good = False
+            if enable_llm_semantic_top_n == 0:
+                recs_all = list(res.get("recommendations") or [])
+                scores_finite = all(math.isfinite(float(x.get("final_score", 0.0))) for x in recs_all)
+                existing_good = self.hub.get_recommendation_cache(selection_mode, indices_key, enable_companion_strategies, top_k)
+                min_healthy_rows = 5 if existing_good is not None else 1
+                # Guard 4: Zero-Poisoning Cache Guard — NEVER overwrite a healthy cache with an empty/degraded result!
+                if len(recs_all) >= min_healthy_rows and scores_finite:
+                    meta_saved = self.hub.upsert_recommendation_cache(
+                        selection_mode=selection_mode,
+                        indices_key=indices_key,
+                        enable_companion=enable_companion_strategies,
+                        top_k=store_k,
+                        weights_version_id=res_vid,
+                        trigger_reason="manual_force_refresh" if force_refresh else trigger_reason,
+                        market_session=sess,
+                        compute_ms=comp_ms,
+                        payload=res,
+                    )
+                    gen_iso = meta_saved["generated_at"]
+                elif existing_good and isinstance(existing_good.get("payload"), dict):
+                    # Preserve previous healthy cache snapshot on transient upstream data hiccup!
+                    cache_preserved_last_good = True
+                    res = dict(existing_good["payload"])
+                    gen_iso = str(existing_good.get("generated_at", datetime.now(timezone.utc).isoformat()))
+                else:
+                    gen_iso = datetime.now(timezone.utc).isoformat()
             else:
                 gen_iso = datetime.now(timezone.utc).isoformat()
-        else:
-            gen_iso = datetime.now(timezone.utc).isoformat()
 
-        held_active_codes = self._collect_active_held_codes()
-        res["recommendations"] = self._slice_preserving_held(
-            list(res.get("recommendations") or []),
-            top_k,
-            held_active_codes,
-        )
-        res["cache_meta"] = {
-            "cache_hit": cache_preserved_last_good,
-            "cache_guard_preserved_last_good": cache_preserved_last_good,
-            "cache_key": self.hub.make_recommendation_cache_key(selection_mode, indices_key, enable_companion_strategies, max(top_k, 28)),
-            "generated_at": gen_iso,
-            "generated_at_bj": datetime.fromisoformat(gen_iso).astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M:%S"),
-            "age_sec": 0.0,
-            "trigger_reason": "manual_force_refresh" if force_refresh else trigger_reason,
-            "market_session": sess,
-            "weights_version_id": res_vid,
-            "weights_synced": True,
-            "compute_ms": comp_ms,
-            "policy": "交易日统一在 10:30 / 11:35 / 14:30 / 15:15 / 16:20 关键节点自动刷新，支持随时手动重算，网页毫秒级直读缓存",
-        }
-        return res
+            held_active_codes = self._collect_active_held_codes()
+            res["recommendations"] = self._slice_preserving_held(
+                list(res.get("recommendations") or []),
+                top_k,
+                held_active_codes,
+            )
+            res["cache_meta"] = {
+                "cache_hit": cache_preserved_last_good,
+                "cache_guard_preserved_last_good": cache_preserved_last_good,
+                "cache_key": self.hub.make_recommendation_cache_key(selection_mode, indices_key, enable_companion_strategies, store_k),
+                "generated_at": gen_iso,
+                "generated_at_bj": datetime.fromisoformat(gen_iso).astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+                "age_sec": 0.0,
+                "trigger_reason": "manual_force_refresh" if force_refresh else trigger_reason,
+                "market_session": sess,
+                "weights_version_id": res_vid,
+                "weights_synced": True,
+                "compute_ms": comp_ms,
+                "policy": "交易日统一在 10:30 / 11:35 / 14:30 / 15:15 / 16:20 关键节点自动刷新，支持随时手动重算，网页毫秒级直读缓存",
+            }
+            return res
+
+        if enable_llm_semantic_top_n == 0:
+            with self._get_rec_key_lock(rec_lock_key):
+                return _compute_and_store()
+        return _compute_and_store()
 
     def refresh_recommendation_cache_matrix(
         self,

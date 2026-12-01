@@ -22,6 +22,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from carbon_quant.api.snapshot_cache import warm_all_web_snapshots
 from carbon_quant.data import get_data_hub
 from carbon_quant.data.cninfo_minefield_vault import get_cninfo_minefield_vault
 from carbon_quant.strategies.u3_midsmall_multifactor import get_u3_midsmall_strategy
@@ -64,6 +65,13 @@ def main() -> None:
         f"hard_blocked={dc.get('hard_blocked_count', 0)} elapsed={time.time()-t0:.1f}s top5={top5}",
         flush=True,
     )
+
+    # 1.5. Re-warm all web static snapshots atomically so web reads stay <50ms after 18:30 cron
+    try:
+        warm_res = warm_all_web_snapshots(force_refresh=True, include_recommendations=False, trigger_reason="u3_daily_cron_job")
+        print(f"[Static Snapshots Warmed] total_ms={warm_res.get('total_ms')}", flush=True)
+    except Exception as exc:
+        print(f"[Static Snapshots Warm Warning] {exc}", flush=True)
 
     # 2. Slowly archive historical CNINFO minefield slices (at most 2/day, 1.5s/page, auto-cooldown on 403)
     if args.backfill_slices > 0:

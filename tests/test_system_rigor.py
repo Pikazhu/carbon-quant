@@ -2117,6 +2117,225 @@ class TestCarbonQuantRigor(unittest.TestCase):
         self.assertNotIn("tab-backtest", v2_html)
         self.assertLess(v2_html.index('data-tab="tab-u3-o6"'), v2_html.index('data-tab="tab-ops"'))
 
+    def test_prewarmed_snapshot_cache_multisource_swr_and_canonical_rec_keys(self) -> None:
+        import json
+        import os
+        import time
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        from carbon_quant.api.app import create_app
+        from carbon_quant.api.snapshot_cache import (
+            StaticSnapshotCache,
+            build_overview_snapshot,
+            build_portfolio_orders_snapshot,
+        )
+        from carbon_quant.data import get_data_hub
+        from carbon_quant.scoring.composer import (
+            DEFAULT_PRECOMPUTED_CACHE_PROFILES,
+            MultiStrategyComposer,
+            canonicalize_rebalance_indices,
+        )
+
+        # 1. Canonicalization & precomputed profile coverage
+        self.assertEqual(
+            canonicalize_rebalance_indices(("000300", "000905", "000852", "000688", "399006"), True),
+            ("000300", "000905"),
+        )
+        for _mode, _idxs, _comp, tk in DEFAULT_PRECOMPUTED_CACHE_PROFILES:
+            self.assertGreaterEqual(tk, 32)
+
+        # 2. Multi-process disk mtime detection & Stale-While-Revalidate (SWR)
+        with tempfile.TemporaryDirectory(prefix="cq_snap_swr_") as tmpd:
+            sc = StaticSnapshotCache(Path(tmpd))
+            v1 = sc.get_or_build("demo", "v1|t1", lambda: {"ver": 1}, max_age_sec=60.0)
+            self.assertEqual(v1["ver"], 1)
+
+            # Simulate another process (e.g. quant-explorer) writing a newer snapshot directly to disk
+            fp = Path(tmpd) / "demo.json"
+            fp.write_text(json.dumps({"_tag": "v1|t1", "_ts": time.time() + 10.0, "data": {"ver": 2}}), encoding="utf-8")
+            os.utime(fp, (time.time() + 20.0, time.time() + 20.0))
+            v2 = sc.get_or_build("demo", "v1|t1", lambda: {"ver": 999}, max_age_sec=60.0)
+            self.assertEqual(v2["ver"], 2)
+
+            # SWR returns stale cached value immediately without blocking while rebuilding in background
+            called = {"n": 0}
+            done_ev = __import__("threading").Event()
+
+            def _slow_builder() -> dict:
+                called["n"] += 1
+                time.sleep(0.05)
+                done_ev.set()
+                return {"ver": 3}
+
+            swr_res = sc.get_or_build(
+                "demo",
+                "v1|t2",
+                _slow_builder,
+                max_age_sec=60.0,
+                allow_stale_revalidate=True,
+                schema_prefix="v1|",
+            )
+            self.assertEqual(swr_res["ver"], 2)
+            self.assertTrue(done_ev.wait(timeout=3.0))
+            time.sleep(0.05)
+            v3 = sc.get_or_build("demo", "v1|t2", _slow_builder, max_age_sec=60.0)
+            self.assertEqual(v3["ver"], 3)
+            self.assertEqual(called["n"], 1)
+
+        # 3. Recommendation cache hits canonical 5-index URL & does not expire off-hours (>4h age)
+        hub = get_data_hub()
+        comp = MultiStrategyComposer(hub=hub)
+        test_mode = "__unit_test_swr_mode__"
+        ck = hub.make_recommendation_cache_key(test_mode, "000300,000905", True, 40)
+        cur_vid = str(comp.get_active_weights().get("version_id", ""))
+        live_ctx = hub.resolve_action_trading_context()
+        try:
+            cyc_id = str(comp.rebalance_strat.registry.get_active_or_next_cycle(live_ctx["target_action_date"]).get("cycle_id") or "")
+            off_cnt = len(hub.get_official_rebalance_events(cyc_id))
+        except Exception:
+            off_cnt = 0
+        sample_payload = {
+            "weights_info": {"version_id": cur_vid},
+            "strategy_scorecard": [],
+            "trading_context": {"target_action_date": live_ctx["target_action_date"]},
+            "official_events_count": off_cnt,
+            "selection_mode": test_mode,
+            "total_candidates": 2,
+            "recommendations": [
+                {
+                    "code": "600487",
+                    "name": "亨通光电",
+                    "strategy_id": "csi_index_rebalance",
+                    "index_code": "000300",
+                    "event_type": "FRESH_CSI300_ADD",
+                    "direction": "STRONG_BUY",
+                    "consensus_tier": "CORE",
+                    "inclusion_prob": 1.0,
+                    "adv20_yi": 10.0,
+                    "flow_impact_days": 0.8,
+                    "expected_return_pct": 3.5,
+                    "final_score": 82.0,
+                    "extra": {"is_official_announced": True},
+                },
+                {
+                    "code": "002379",
+                    "name": "中科曙光",
+                    "strategy_id": "csi_index_rebalance",
+                    "index_code": "000300",
+                    "event_type": "FRESH_CSI300_ADD",
+                    "direction": "BUY",
+                    "consensus_tier": "CORE",
+                    "inclusion_prob": 0.8,
+                    "adv20_yi": 12.0,
+                    "flow_impact_days": 0.6,
+                    "expected_return_pct": 2.4,
+                    "final_score": 74.0,
+                    "extra": {},
+                },
+            ],
+        }
+        try:
+            hub.upsert_recommendation_cache(
+                selection_mode=test_mode,
+                indices_key="000300,000905",
+                enable_companion=True,
+                top_k=40,
+                weights_version_id=cur_vid,
+                trigger_reason="unit_test_offhours",
+                market_session="AFTER_HOURS",
+                compute_ms=10.0,
+                payload=sample_payload,
+            )
+            # Backdate generated_at by 7 hours (>14400s) and verify ZERO recompute during AFTER_HOURS
+            seven_h_ago = datetime.fromtimestamp(time.time() - 25200.0, tz=timezone.utc).isoformat()
+            with hub._db_lock:
+                conn = hub._connect()
+                try:
+                    conn.execute("UPDATE recommendation_cache SET generated_at=? WHERE cache_key=?", (seven_h_ago, ck))
+                    conn.commit()
+                finally:
+                    conn.close()
+
+            off_ctx = {**live_ctx, "market_session": "AFTER_HOURS"}
+            with patch.object(hub, "resolve_action_trading_context", return_value=off_ctx), \
+                 patch.object(comp, "build_recommendations", side_effect=AssertionError("Should NOT recompute on off-hours cache hit")):
+                got = comp.get_recommendations_cached(
+                    selection_mode=test_mode,
+                    enable_companion_strategies=True,
+                    enable_llm_semantic_top_n=0,
+                    top_k=32,
+                    target_indices=("000300", "000905", "000852", "000688", "399006"),
+                    force_refresh=False,
+                )
+            self.assertTrue(got["cache_meta"]["cache_hit"])
+            self.assertFalse(got["cache_meta"]["stale_revalidating"])
+            self.assertEqual(len(got["recommendations"]), 2)
+        finally:
+            with hub._db_lock:
+                conn = hub._connect()
+                try:
+                    conn.execute("DELETE FROM recommendation_cache WHERE cache_key=?", (ck,))
+                    conn.commit()
+                finally:
+                    conn.close()
+
+        # 4. Snapshot tags ignore unrelated SQLite writes and POST_CLOSE <-> AFTER_HOURS flips
+        with tempfile.TemporaryDirectory(prefix="cq_tag_stable_") as tmpd2:
+            sc2 = StaticSnapshotCache(Path(tmpd2))
+            ctx_post = {**live_ctx, "market_session": "POST_CLOSE"}
+            ctx_after = {**live_ctx, "market_session": "AFTER_HOURS"}
+            with patch.object(hub, "resolve_action_trading_context", return_value=ctx_post), \
+                 patch.object(hub, "storage_summary", return_value={}):
+                build_overview_snapshot(sc2, force_refresh=True, allow_swr=False)
+            # Unrelated table write in recommendation_cache
+            hub.upsert_recommendation_cache(
+                selection_mode="__unrelated_noise__",
+                indices_key="000300",
+                enable_companion=True,
+                top_k=40,
+                weights_version_id="v",
+                trigger_reason="noise",
+                market_session="AFTER_HOURS",
+                compute_ms=1.0,
+                payload={"recommendations": [{"code": "000001"}]},
+            )
+            try:
+                with patch.object(hub, "resolve_action_trading_context", return_value=ctx_after), \
+                     patch.object(hub, "get_total_passive_aum_by_index", side_effect=AssertionError("Overview tag should remain valid")):
+                    ov_hit = build_overview_snapshot(sc2, force_refresh=False, allow_swr=False)
+                self.assertEqual(ov_hit["trading_context"]["market_session"], "AFTER_HOURS")
+            finally:
+                with hub._db_lock:
+                    conn = hub._connect()
+                    try:
+                        conn.execute("DELETE FROM recommendation_cache WHERE selection_mode='__unrelated_noise__'")
+                        conn.commit()
+                    finally:
+                        conn.close()
+
+        # 5. All 4-tab read endpoints return HTTP 200 (keep test fast via accuracy stub & smaller-top_k SWR verification)
+        from carbon_quant.strategies.csi_rebalance import CSIRebalanceStrategy
+
+        app = create_app()
+        client = TestClient(app)
+        with patch.object(CSIRebalanceStrategy, "evaluate_walk_forward_accuracy", return_value={}), \
+             patch.object(MultiStrategyComposer, "build_recommendations", side_effect=AssertionError("Should hit cache / SWR without blocking")):
+            for ep in (
+                "/api/portfolio/orders",
+                "/api/portfolio/performance",
+                "/api/overview",
+                "/api/signals/recommendations?selection_mode=active_champion&indices=000300%2C000905%2C000852%2C000688%2C399006&enable_companion=true&llm_top_n=0&top_k=28&force_refresh=false",
+                "/api/signals/recommendations?selection_mode=active_champion&indices=000300%2C000905%2C000852%2C000688%2C399006&enable_companion=true&llm_top_n=0&top_k=32&force_refresh=false",
+                "/api/index/official-rebalance-flows?force_refresh=false",
+                "/api/signals/accuracy?model_type=ensemble&force_refresh=false",
+                "/api/u3-multifactor/dashboard?top_n=5&strict_veto=false&force_refresh=false&include_intraday=true",
+                "/api/data/freshness",
+                "/api/explorer/campaigns",
+            ):
+                r_ep = client.get(ep)
+                self.assertEqual(r_ep.status_code, 200, f"{ep} returned {r_ep.status_code}")
+
 
 if __name__ == "__main__":
     unittest.main()
