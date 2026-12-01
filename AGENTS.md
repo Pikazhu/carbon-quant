@@ -86,3 +86,23 @@
    - 生产服务器：SSH 别名 `portfolio-server`，代码目录 `/srv/quant/app`，Python 虚拟环境 `/srv/quant/.venv/bin/python`，主服务 `quant-api.service`（`127.0.0.1:8100`）与 `quant-explorer.service`，线上域名 `https://gupiao.maochudao.online/`。
    - O6 定时任务：由 `portfolio-server` crontab（工作日 `18:30` 北京时间，自动每季度用近 3 年 PIT 数据滚动重训）自动维护。
    - **完整交付验收流程（缺一不可）**：本地静态检查（`py_compile` / `node --check`）→ 本地 `pytest tests/test_system_rigor.py` 全通过 → 同步至 `portfolio-server` 并重启服务 → 远程 `pytest` 全通过 → 线上 `https://gupiao.maochudao.online/` 真实 API 返回值复核。
+
+---
+
+## 7. Git 版本管理、自动提交与适时推送规范
+1. **仓库与分支基准**：
+   - 主分支：`main`；私有远端：`origin`（`https://github.com/Pikazhu/carbon-quant.git`）。
+   - 常规功能与修复在验证通过后直接提交至 `main`，保持清晰线性历史；高风险架构重构或大型实验可先开 `feat/<topic>` 或 `exp/<topic>` 分支，实证与测试通过后再合并回 `main`。
+2. **重大更新自动提交**：
+   - 每当完成独立里程碑或重大更新（新增/调优策略、实证通过的模型或风控升级、前后端核心功能变更、核心测试补全、线上部署闭环、项目规范更新等）并在本地静态检查与相关测试通过后，Agent 须**主动执行 `git add` + `git commit`**，无需等待用户再次提醒。
+   - 提交信息统一采用 Conventional Commits 规范：`feat:`、`fix:`、`refactor:`、`perf:`、`test:`、`docs:`、`chore:`（可带模块作用域，如 `feat(u3): ...`、`fix(api): ...`），简明概括改动内容与原因。
+3. **提交前安全与体积红线**：
+   - 每次提交前必须先核对 `git status` 与 `git diff --cached --stat`。
+   - **严禁**将 `.env*`、`config/llm_profiles.local.json`、原始 API Key/密钥、`data_store/`、`*.db`/`*.sqlite`/`*.parquet`、`catboost_info/`、模型权重（`*.pt`/`*.cbm`/`*.pkl` 等）或临时日志纳入版本库。
+4. **适时推送远端（`origin/main`）**：
+   - 在以下时机自动执行 `git push origin main`（非交互式 `GIT_TERMINAL_PROMPT=0`）：
+     1. 完成线上生产部署与验收闭环后；
+     2. 完成重大功能、策略或项目规范里程碑提交后；
+     3. 本地提交领先 `origin/main` ≥ 3 个 commit，或单次重要开发会话收尾时。
+   - **严禁**推送未通过本地检查/测试的半成品代码；**严禁**对 `main` 分支执行 `git push --force`。
+
