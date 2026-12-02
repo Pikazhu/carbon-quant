@@ -1378,8 +1378,60 @@ class MultiStrategyBacktester:
             "scientific_score": uni["scientific_score"],
         }
 
+    # ── 11. Optional Satellite: Registration IPO & Sub-New Contrarian ────────
+    def backtest_ipo_subnew_contrarian(self, cfg: Dict[str, Any], n_trials: int = 30) -> Dict[str, Any]:
+        """PIT walk-forward backtest for `ipo_subnew_contrarian` (2019-2026 registration IPOs)."""
+        if not self.hub.has_var_warehouse() or self.hub.legacy_var_dir is None:
+            return {"strategy_id": "ipo_subnew_contrarian", "metrics": {}, "scientific_score": 20.0}
+        from scripts.research_ipo_subnew_empirical import (
+            _eval_combined_portfolio,
+            _load_registration_ipo_universe,
+        )
+
+        var_dir = self.hub.legacy_var_dir
+        stk_data, tcal, d2i, bo_arr, bc_arr = _load_registration_ipo_universe(var_dir)
+        lk_files = sorted((var_dir / "em" / "lockup").glob("*.parquet"))
+        if not lk_files:
+            return {"strategy_id": "ipo_subnew_contrarian", "metrics": {}, "scientific_score": 20.0}
+        lk = pd.concat([pd.read_parquet(f) for f in lk_files], ignore_index=True)
+        lk_sub = lk[lk["code"].isin(stk_data)].dropna(subset=["FREE_DATE"]).copy()
+        lk_sub["fd"] = pd.to_datetime(lk_sub["FREE_DATE"], errors="coerce").dt.strftime("%Y-%m-%d")
+        lk_inst = lk_sub[lk_sub["FREE_SHARES_TYPE"].astype(str).str.contains("首发机构配售", na=False)].drop_duplicates(["code", "fd"])
+        lk_all_map = lk_sub.groupby("code")["fd"].apply(list).to_dict()
+
+        prof = pd.read_parquet(var_dir / "profit.parquet")
+        prof["nd"] = pd.to_datetime(prof["notice_date"].fillna(prof["update_date"]), errors="coerce").dt.strftime("%Y-%m-%d")
+        prof["np_val"] = pd.to_numeric(prof["net_profit"], errors="coerce")
+        prof = prof.dropna(subset=["code", "nd", "np_val"]).sort_values("nd")
+        prof_map = {str(c): (g["nd"].tolist(), g["np_val"].values) for c, g in prof.groupby("code")}
+
+        uni, _ = _eval_combined_portfolio(
+            stk_data,
+            tcal,
+            d2i,
+            bo_arr,
+            bc_arr,
+            lk_inst,
+            lk_all_map,
+            prof_map,
+            lk_pre20_ex_max=float(cfg.get("lk_pre20_ex_max", -0.07)),
+            lk_rel_iss_max=float(cfg.get("lk_rel_iss_max", 0.90)),
+            lk_turn_max=float(cfg.get("lk_turn_max", 8.0)),
+            wash_rel_iss_max=float(cfg.get("wash_rel_iss_max", 0.25)),
+            wash_ex5_max=float(cfg.get("wash_ex5_max", -0.10)),
+            wash_turn_max=float(cfg.get("wash_turn_max", 5.5)),
+            hold_days=int(cfg.get("hold_days", 15)),
+        )
+        return {
+            "strategy_id": "ipo_subnew_contrarian",
+            "metrics": uni,
+            "scientific_score": uni["scientific_score"],
+        }
+
     # ── Dispatcher ───────────────────────────────────────────────────────────
     def run_task(self, strategy_id: str, cfg: Dict[str, Any], n_trials: int = 1) -> Dict[str, Any]:
+        if strategy_id == "ipo_subnew_contrarian":
+            return self.backtest_ipo_subnew_contrarian(cfg, n_trials=n_trials)
         if strategy_id == "futures_basis_calendar":
             return self.backtest_futures_basis_calendar(cfg, n_trials=n_trials)
         if strategy_id == "pv_rebalance_ml":

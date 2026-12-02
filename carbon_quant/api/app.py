@@ -19,6 +19,7 @@ from carbon_quant.api.snapshot_cache import (
     build_data_freshness_snapshot,
     build_explorer_campaigns_snapshot,
     build_hk_connect_radar_snapshot,
+    build_ipo_subnew_radar_snapshot,
     build_official_flows_snapshot,
     build_overview_snapshot,
     build_portfolio_orders_snapshot,
@@ -248,6 +249,7 @@ def create_app() -> FastAPI:
                 {"id": "chip_concentration", "name": "股东户数骤降·筹码集中事件策略", "status": "WEAK_DEMOTED"},
                 {"id": "cross_sectional_momentum", "name": "低换手低波·稳健趋势多因子策略 (CSI800)", "status": "WEAK_DEMOTED"},
                 {"id": "share_buyback_event", "name": "上市公司主动回购与注销事件策略 (共振辅助)", "status": "UNVERIFIED_SATELLITE"},
+                {"id": "ipo_subnew_contrarian", "name": "注册制新股次新·散户退潮错杀反转策略 (可选卫星)", "status": "VALIDATED_OPTIONAL_SATELLITE"},
                 {"id": "llm_semantic_catalyst", "name": "LLM公告舆情语义催化与排雷策略", "status": "ACTIVE_ON_DEMAND"},
             ],
         }
@@ -306,7 +308,7 @@ def create_app() -> FastAPI:
     @application.post("/api/signals/cache/refresh", dependencies=[Depends(_require_admin_or_direct_local)])
     def api_recommendations_cache_refresh() -> Dict[str, Any]:
         res = get_composer().refresh_recommendation_cache_matrix(trigger_reason="manual_api_refresh")
-        snap_cache.invalidate("portfolio_orders", "portfolio_performance", "overview", "u3_dashboard_top5", "hk_connect_radar")
+        snap_cache.invalidate("portfolio_orders", "portfolio_performance", "overview", "u3_dashboard_top5", "hk_connect_radar", "ipo_subnew_radar")
         _spawn_bg_warmup()
         return res
 
@@ -331,7 +333,7 @@ def create_app() -> FastAPI:
             top_n=5,
             include_intraday=include_intraday,
         )
-        snap_cache.invalidate("portfolio_orders", "portfolio_performance", "overview", "u3_dashboard_top5", "hk_connect_radar")
+        snap_cache.invalidate("portfolio_orders", "portfolio_performance", "overview", "u3_dashboard_top5", "hk_connect_radar", "ipo_subnew_radar")
         _spawn_bg_warmup()
         status = get_portfolio_order_engine()._build_score_refresh_status(u3_dashboard=u3_dash)
         return {
@@ -505,8 +507,21 @@ def create_app() -> FastAPI:
 
     # ── 5. Single-Account Actionable Order Sheet, Futures & Weight Radar ─────
     @application.get("/api/portfolio/orders")
-    def api_portfolio_orders(force_refresh: bool = Query(default=False)) -> Dict[str, Any]:
-        return build_portfolio_orders_snapshot(snap_cache, force_refresh=force_refresh)
+    def api_portfolio_orders(
+        force_refresh: bool = Query(default=False),
+        include_optional_ipo: bool = Query(default=False),
+    ) -> Dict[str, Any]:
+        sheet = build_portfolio_orders_snapshot(snap_cache, force_refresh=force_refresh)
+        if not include_optional_ipo:
+            return sheet
+        out = dict(sheet)
+        radar = build_ipo_subnew_radar_snapshot(snap_cache, force_refresh=force_refresh)
+        out["optional_ipo_overlay"] = get_portfolio_order_engine().build_optional_ipo_overlay(
+            out,
+            as_of_date=str(out.get("target_action_date") or ""),
+            radar_payload=radar,
+        )
+        return out
 
     @application.get("/api/portfolio/performance")
     def api_portfolio_performance(force_refresh: bool = Query(default=False)) -> Dict[str, Any]:
@@ -577,6 +592,10 @@ def create_app() -> FastAPI:
     @application.get("/api/index/hk-connect-radar")
     def api_hk_connect_radar(force_refresh: bool = Query(default=False)) -> Dict[str, Any]:
         return build_hk_connect_radar_snapshot(snap_cache, force_refresh=force_refresh)
+
+    @application.get("/api/ipo-subnew/radar")
+    def api_ipo_subnew_radar(force_refresh: bool = Query(default=False)) -> Dict[str, Any]:
+        return build_ipo_subnew_radar_snapshot(snap_cache, force_refresh=force_refresh)
 
     @application.get("/api/monitor/positions")
     def api_get_positions() -> Dict[str, Any]:

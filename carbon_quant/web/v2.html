@@ -14,6 +14,7 @@
         <button type="button" class="nav-link active" data-tab="tab-home">今日最优操作</button>
         <button type="button" class="nav-link" data-tab="tab-index-rebal">指数调整策略</button>
         <button type="button" class="nav-link" data-tab="tab-u3-o6">全天候中小盘 O6</button>
+        <button type="button" class="nav-link" data-tab="tab-ipo-subnew">可选·新股次新</button>
         <button type="button" class="nav-link" data-tab="tab-ops">数据与寻优体检</button>
       </nav>
       <div class="masthead-actions">
@@ -45,13 +46,19 @@
             <h2 class="sec-h2">今日执行指令与当前持仓</h2>
             <p class="sec-sub" id="v2OrdersMeta">单期操作控制在 2 分钟内完成，每条标的均附全站统一评分、买卖窗口与大概率收益区间。</p>
           </div>
-          <button type="button" class="text-action" id="v2BtnFreshTop4Inline" style="display:none;" onclick="openV2FreshTop4Modal()">空仓起步 Top-4 方案</button>
+          <div class="inline-controls">
+            <label class="clean-check" title="仅当出现评分超越主策略门槛的6个月网下机构解禁出清或破发缩量错杀买点时叠加展示，不改动主策略持仓">
+              <input type="checkbox" id="v2ChkIncludeOptIpo" onchange="toggleV2OptionalIpo(this.checked)" /> 纳入可选新股策略
+            </label>
+            <button type="button" class="text-action" id="v2BtnFreshTop4Inline" style="display:none;" onclick="openV2FreshTop4Modal()">空仓起步 Top-4 方案</button>
+          </div>
         </div>
 
         <div class="paper-sheet" id="v2HomeOrdersSheet">
           <p class="empty-note">正在读取实时买卖指令单...</p>
         </div>
 
+        <div id="v2HomeOptIpoBox"></div>
         <div id="v2HomeExitBox"></div>
       </section>
 
@@ -498,7 +505,93 @@
       </section>
     </section>
 
-    <!-- TAB 4: OPS / DATA FRESHNESS & RESEARCH CAMPAIGNS -->
+    <!-- TAB 4: OPTIONAL IPO & SUB-NEW CONTRARIAN SATELLITE -->
+    <section id="tab-ipo-subnew" class="tab-pane">
+      <div class="verdict-header">
+        <div class="verdict-main">
+          <h1 class="verdict-h1">注册制新股与次新股·散户退潮错杀策略（可选）</h1>
+          <p class="verdict-sub" id="v2IpoHeroSub">不追首周炒作、不接首日飞刀、不跟龙虎榜；仅捕捉「6个月网下机构配售解禁出清」与「破发/近发行价缩量洗盘」两大反散户错杀机制。</p>
+        </div>
+        <div class="verdict-links">
+          <button type="button" class="btn-ghost" id="v2BtnToggleHomeIpo" onclick="toggleV2OptionalIpo()">联动纳入主页推荐：已关闭</button>
+          <button type="button" class="text-action" onclick="loadV2IpoRadar(true)">刷新新股雷达</button>
+          <button type="button" class="text-action" onclick="switchV2Tab('tab-home')">返回今日主页</button>
+        </div>
+      </div>
+
+      <div class="metric-strip" id="v2IpoMetrics"></div>
+
+      <section class="editorial-sec">
+        <div class="sec-head">
+          <div>
+            <h2 class="sec-h2">当期新股 / 次新错杀信号与低吸观察池</h2>
+            <p class="sec-sub" id="v2IpoHurdleNote">按全站统一 15 日期望口径与当前上位策略同台竞价；单股控仓 ≤20%（200万约40万），总卫星仓位 ≤25%。</p>
+          </div>
+        </div>
+        <div class="paper-sheet">
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>操作建议与分级 (200万)</th>
+                  <th>标的与现价</th>
+                  <th>全站统一评分</th>
+                  <th>买卖时间窗与限价</th>
+                  <th>15日预期与实证区间</th>
+                  <th>量化依据与排除项</th>
+                </tr>
+              </thead>
+              <tbody id="v2IpoCandidatesBody">
+                <tr><td colspan="6">正在扫描注册制新股与次新池...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="editorial-sec">
+        <div class="sec-head">
+          <div>
+            <h2 class="sec-h2">未来 60 日「首发 6 个月网下机构配售解禁」跟踪哨</h2>
+            <p class="sec-sub">解禁前 [F-11, F-1] 散户恐慌抛售平均跑输 -1.60% 禁止抢跑；若已超跌且非暴利盘，静待 F+1 开盘出清买点。</p>
+          </div>
+        </div>
+        <div class="paper-sheet">
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>标的</th>
+                  <th>机构配售解禁日</th>
+                  <th>距发行价涨跌</th>
+                  <th>近20日超额 / 回撤</th>
+                  <th>5日换手 / 解禁规模</th>
+                  <th>阶段状态与操作提示</th>
+                </tr>
+              </thead>
+              <tbody id="v2IpoUnlockBody">
+                <tr><td colspan="6">正在读取首发机构配售解禁排期...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="editorial-sec">
+        <div id="v2IpoAvoidBox"></div>
+      </section>
+
+      <section class="editorial-sec">
+        <details class="clean-details">
+          <summary>展开查看：2019–2026 年 1,359 只注册制新股 8 大方向正反实证对比与逐年收益档案</summary>
+          <div class="details-body" id="v2IpoEmpBody">
+            正在读取新股次新实证研究档案...
+          </div>
+        </details>
+      </section>
+    </section>
+
+    <!-- TAB 5: OPS / DATA FRESHNESS & RESEARCH CAMPAIGNS -->
     <section id="tab-ops" class="tab-pane">
       <div class="verdict-header">
         <div class="verdict-main">
@@ -627,6 +720,6 @@
     </div>
   </div>
 
-  <script src="/static/v2.js?v=20261201v4"></script>
+  <script src="/static/v2.js?v=20261202v1"></script>
 </body>
 </html>

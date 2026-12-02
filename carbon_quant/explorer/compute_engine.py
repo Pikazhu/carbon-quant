@@ -32,6 +32,7 @@ STRATEGY_DISPLAY_NAMES: Dict[str, str] = {
     "cross_sectional_momentum": "低换手低波·稳健趋势多因子策略 (CSI800)",
     "pv_rebalance_ml": "调仓量价微观结构 ML 滚动叠加模型 (22特征非线性寻优)",
     "share_buyback_event": "上市公司主动回购与注销事件策略 (辅助)",
+    "ipo_subnew_contrarian": "注册制新股次新·散户退潮错杀反转策略 (可选卫星)",
 }
 
 EXPLORED_STRATEGIES: Tuple[str, ...] = (

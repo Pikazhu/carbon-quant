@@ -31,6 +31,7 @@ STRATEGY_LABELS_CN: Dict[str, str] = {
     "star50_chinext_rebal": "科创50·创业板指调仓",
     "dividend_fcf_quality": "红利现金流低波多因子",
     "pead_earnings_drift": "财报超预期漂移(PEAD)",
+    "ipo_subnew_contrarian": "新股次新·散户退潮反转(可选)",
     "autopilot": "全自动策略组合",
 }
 
@@ -46,6 +47,7 @@ STRATEGY_EMPIRICAL_DEFAULTS: Dict[str, Tuple[float, float, float, str, float]] =
     "calendar_style_rotation": (1.35, 20.0, 83.0, "-3.5% ~ +6.5% (80%区间)", 76.7),
     "hstech_weight_cap": (2.16, 8.0, 68.5, "-5.5% ~ +12.5% (80%区间)", 66.7),
     "u3_midsmall_multifactor": (1.02, 10.0, 91.2, "-7.0% ~ +9.5% (80%区间)", 57.5),
+    "ipo_subnew_contrarian": (2.05, 15.0, 72.4, "-8.5% ~ +14.8% (80%区间)", 63.6),
 }
 
 STRATEGY_ANNUAL_EXPECTATIONS: Dict[str, Dict[str, str]] = {
@@ -4145,6 +4147,82 @@ class PortfolioOrderEngine:
             "next_milestone": next_milestone,
             "score_refresh_status": self._build_score_refresh_status(now_utc=now_utc, u3_dashboard=cached_u3_dash),
             "u3_rotation_preview": u3_rotation_preview,
+        }
+
+    def build_optional_ipo_overlay(
+        self,
+        base_order_sheet: Dict[str, Any],
+        as_of_date: Optional[str] = None,
+        radar_payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Read-only optional overlay that evaluates whether any `ipo_subnew_contrarian` BUY signal
+        beats the active primary strategy hurdle, without ever mutating SQLite `portfolio_positions`
+        or `autopilot_pending_orders`.
+        """
+        from carbon_quant.strategies.ipo_subnew_contrarian import get_ipo_subnew_strategy
+
+        cutoff = str(as_of_date or base_order_sheet.get("target_action_date") or date.today().isoformat())[:10]
+        radar = radar_payload or get_ipo_subnew_strategy().build_live_optional_radar(
+            as_of_date=cutoff,
+            allow_live_quotes=False,
+        )
+        hurdle = radar.get("hurdle_comparison") or {}
+        cands = list(radar.get("candidates") or [])
+        held_codes = {str(p.get("code") or "")[:6] for p in (base_order_sheet.get("hold_positions") or [])}
+        buy_beats = [c for c in cands if c.get("direction") == "BUY" and c.get("beats_hurdle") and str(c.get("code") or "")[:6] not in held_codes]
+
+        suggested_orders: List[Dict[str, Any]] = []
+        rem_cap = 25.0
+        for c in buy_beats[:2]:
+            if rem_cap < 10.0:
+                break
+            w_pct = min(20.0, rem_cap, float(c.get("target_weight_pct") or 15.0))
+            rem_cap = round(rem_cap - w_pct, 1)
+            suggested_orders.append(
+                {
+                    "code": c["code"],
+                    "name": c["name"],
+                    "market": c.get("market", "SZ"),
+                    "strategy_id": "ipo_subnew_contrarian",
+                    "strategy_label": STRATEGY_LABELS_CN["ipo_subnew_contrarian"],
+                    "action": "OPTIONAL_BUY",
+                    "action_label": f"可选卫星买入 {w_pct:g}%",
+                    "risk_tier_code": "HIGH_BETA_AGGRESSIVE",
+                    "risk_tier_badge": "⚡ 高弹性·高波动",
+                    "weight_pct": w_pct,
+                    "ref_amount_200w_wan": round(w_pct * 2.0, 1),
+                    "quant_score": float(c["final_score"]),
+                    "current_price": float(c["current_price"]),
+                    "suggested_buy_limit_price": float(c["suggested_buy_limit_price"]),
+                    "gap_up_score_rule": c.get("gap_up_score_rule", ""),
+                    "entry_window": c.get("entry_window", ""),
+                    "expected_holding_days": 15,
+                    "planned_exit_date": c.get("planned_exit_date", ""),
+                    "expected_return_pct": float(c["expected_return_pct"]),
+                    "return_interval_label": c.get("return_interval_label", "-8.5% ~ +14.8% (80%区间)"),
+                    "win_rate_pct": float(c.get("win_rate_pct") or 63.6),
+                    "plain_reason": c.get("plain_reason", ""),
+                }
+            )
+
+        watch_preview = [c for c in cands if c.get("direction") == "WATCH"][:3]
+        has_action = len(suggested_orders) > 0
+        if has_action:
+            names = "、".join(f"{x['code']} {x['name']}(评分{x['quant_score']:.1f})" for x in suggested_orders)
+            summary = f"发现 {len(suggested_orders)} 只新股/次新深度错杀买点超越主策略门槛：{names}（单股上限≤20%/40万，总卫星仓位≤25%）。"
+        else:
+            summary = "今日暂无评分超越主策略门槛的新股错杀买点，建议100%维持主策略持仓"
+
+        return {
+            "enabled": True,
+            "as_of_date": cutoff,
+            "has_action": has_action,
+            "competing_strategy_label": hurdle.get("competing_strategy_label", "全天候 O6"),
+            "hurdle_score": float(hurdle.get("hurdle_score") or 65.7),
+            "summary": summary,
+            "suggested_orders": suggested_orders,
+            "watch_preview": watch_preview,
         }
 
 

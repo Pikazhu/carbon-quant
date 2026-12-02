@@ -175,6 +175,7 @@ class TestCarbonQuantRigor(unittest.TestCase):
             DividendFCFQualityStrategy,
             HSTECHWeightCapStrategy,
             IndexWeightAdjustStrategy,
+            IPOSubNewContrarianStrategy,
             LLMSemanticCatalystStrategy,
             PEADEarningsDriftStrategy,
             ShareBuybackEventStrategy,
@@ -187,6 +188,7 @@ class TestCarbonQuantRigor(unittest.TestCase):
             IndexWeightAdjustStrategy,
             DividendFCFQualityStrategy,
             HSTECHWeightCapStrategy,
+            IPOSubNewContrarianStrategy,
             ChipConcentrationStrategy,
             PEADEarningsDriftStrategy,
             CrossSectionalMomentumStrategy,
@@ -2518,11 +2520,13 @@ class TestCarbonQuantRigor(unittest.TestCase):
         hk_fields[46] = "XIAOMI-W"
         fake_raw = f'v_r_hk01810="{"~".join(hk_fields)}";\n'.encode("gbk")
         mock_resp = MagicMock()
+        mock_resp.content = fake_raw
         mock_resp.read.return_value = fake_raw
         mock_resp.__enter__.return_value = mock_resp
         mock_resp.__exit__.return_value = False
         ad = TencentAdapter()
-        with patch("urllib.request.urlopen", return_value=mock_resp):
+        with patch("requests.Session.get", return_value=mock_resp), \
+             patch("urllib.request.urlopen", return_value=mock_resp):
             q_out = ad.fetch_quotes(["01810.HK"])
         self.assertIn("01810.HK", q_out)
         self.assertAlmostEqual(q_out["01810.HK"]["price"], 25.66, places=2)
@@ -2576,6 +2580,162 @@ class TestCarbonQuantRigor(unittest.TestCase):
         finally:
             self._restore_autopilot_tables(eng.hub, db_snap)
             eng._reconciled_nav_sig = None
+
+    def test_ipo_subnew_optional_strategy_pit_rigor_monotonic_score_and_ui(self) -> None:
+        """Guards PIT lockup filtering, unified 15d score monotonicity, read-only optional order overlay, and V2 UI tab order."""
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import pandas as pd
+        from fastapi.testclient import TestClient
+
+        from carbon_quant.api.app import create_app
+        from carbon_quant.monitor.portfolio_orders import PortfolioOrderEngine
+        from carbon_quant.scoring.composer import MultiStrategyComposer
+        from carbon_quant.strategies.base import SellPlan, StrategySignal
+        from carbon_quant.strategies.ipo_subnew_contrarian import IPOSubNewContrarianStrategy
+
+        # 1. Exact lockup classification: 首发机构配售 ONLY (never 定向增发 or 原股东)
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp)
+            lk_dir = vdir / "em" / "lockup"
+            lk_dir.mkdir(parents=True)
+            pd.DataFrame(
+                [
+                    {"code": "001237.SZ", "SECURITY_NAME_ABBR": "惠康科技", "FREE_DATE": "2026-11-23", "FREE_SHARES_TYPE": "首发机构配售股份", "LIFT_MARKET_CAP": 9717.0, "FREE_SHARES": 2000000},
+                    {"code": "600367.SH", "SECURITY_NAME_ABBR": "红星发展", "FREE_DATE": "2026-11-23", "FREE_SHARES_TYPE": "定向增发机构配售股份", "LIFT_MARKET_CAP": 50000.0, "FREE_SHARES": 5000000},
+                    {"code": "301449.SZ", "SECURITY_NAME_ABBR": "天溯计量", "FREE_DATE": "2026-12-23", "FREE_SHARES_TYPE": "首发原股东限售股份", "LIFT_MARKET_CAP": 80000.0, "FREE_SHARES": 8000000},
+                ]
+            ).to_parquet(lk_dir / "lockup_test.parquet", index=False)
+            strat = IPOSubNewContrarianStrategy()
+            inst_df, all_map, orig_avoid = strat._build_lockup_tables(
+                vdir, {"001237", "600367", "301449"}, cutoff="2026-12-01", d_plus_30_cal="2026-12-31"
+            )
+            self.assertEqual(list(inst_df["c6"]), ["001237"])
+            self.assertNotIn("600367", set(inst_df["c6"]))
+            self.assertIn("301449", orig_avoid)
+            self.assertIn("001237", all_map)
+
+        # 2. Strict PIT cutoff check: historical signals never leak post-cutoff IPOs
+        strat_live = IPOSubNewContrarianStrategy()
+        hist_sigs = strat_live.generate_signals(as_of_date="2026-06-01", include_watch=True, top_n=10, allow_live_quotes=False)
+        for s in hist_sigs:
+            self.assertLessEqual(str((s.extra or {}).get("ipo_date") or ""), "2026-06-01")
+            self.assertGreaterEqual(s.quant_score, 12.0)
+            self.assertLessEqual(s.quant_score, 98.0)
+
+        # 3. Cross-strategy 15d unified score monotonicity in MultiStrategyComposer
+        comp = MultiStrategyComposer()
+
+        def _mk(code: str, sid: str, idx: str, ev: float, hold_d: int, q_raw: float = 75.0) -> StrategySignal:
+            return StrategySignal(
+                code=code, name=code, market="SZ" if code.startswith(("0", "3")) else "SH",
+                strategy_id=sid, index_code=idx, event_type=sid.upper(), direction="BUY",
+                consensus_tier="CORE", quant_score=q_raw, inclusion_prob=1.0, confidence=0.80,
+                current_price=20.0, admc_yi=100.0, adv20_yi=1.5, est_weight_delta_pct=0.0,
+                net_passive_flow_yi=0.0, flow_impact_days=0.0, expected_return_pct=ev,
+                capital_annualized_return_pct=35.0, as_of_date="2026-12-01", entry_window="09:35",
+                sell_plan=SellPlan("15d", "2026-12-22", hold_d, 16.0, 0.0, "exit", "none"),
+                factor_scores={"alpha": 1.0}, rationale="test", extra={},
+            )
+
+        sig_csi = _mk("001399", "csi_index_rebalance", "000300", 3.78, 15, 85.0)
+        sig_240 = _mk("601168", "csi_index_rebalance", "000300", 2.61, 15, 76.0)
+        sig_ipo = _mk("001237", "ipo_subnew_contrarian", "000852", 2.05, 15, 68.2)
+        sig_cal = _mk("510300", "calendar_beta_etf", "000300", 1.35, 20, 62.0)
+        fake_risk = {c: {"regime": "general", "total_penalty": 0.0, "penalties": [], "fund_crowding": None} for c in ("001399", "601168", "001237", "510300")}
+        with patch.object(comp.rebalance_strat, "generate_cycle_signals", return_value=[sig_csi, sig_240]), \
+             patch.object(comp.weight_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.star50_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.csi1000_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.u3_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.calendar_strat, "generate_signals", return_value=[sig_cal]), \
+             patch.object(comp.div_fcf_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.hstech_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.chip_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.pead_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.momentum_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.buyback_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.ipo_subnew_strat, "generate_signals", return_value=[sig_ipo]), \
+             patch.object(comp.risk_overlay, "evaluate_batch", return_value=fake_risk), \
+             patch.object(comp.hub, "get_live_quotes", return_value={}):
+            out_default = comp.build_recommendations(enable_companion_strategies=True, top_k=10)
+            out_with_ipo = comp.build_recommendations(enable_companion_strategies=True, top_k=10, enable_optional_ipo=True)
+        by_def = {r["code"]: r for r in out_default["recommendations"]}
+        by_opt = {r["code"]: r for r in out_with_ipo["recommendations"]}
+        self.assertNotIn("001237", by_def)
+        self.assertIn("001237", by_opt)
+        self.assertGreater(by_opt["001399"]["final_score"], by_opt["601168"]["final_score"])
+        self.assertGreater(by_opt["601168"]["final_score"], by_opt["001237"]["final_score"])
+        self.assertGreater(by_opt["001237"]["final_score"], by_opt["510300"]["final_score"])
+        self.assertEqual(by_opt["001237"]["risk_tier_code"], "HIGH_BETA_AGGRESSIVE")
+
+        # 4. Read-only optional order overlay + API contract + zero SQLite mutation
+        eng = PortfolioOrderEngine()
+        fake_radar = {
+            "status": "OK",
+            "strategy_id": "ipo_subnew_contrarian",
+            "as_of_date": "2026-12-01",
+            "hurdle_comparison": {"competing_strategy_label": "全天候 O6", "hurdle_score": 65.7, "beats_hurdle_count": 1},
+            "strategy_meta": {"scientific_score": 72.39, "excess_per_period_pct": 2.39, "t_stat": 3.14, "dsr_prob": 0.9867, "win_rate_pct": 63.6, "sample_size": 445},
+            "candidates": [
+                {
+                    "code": "001237", "name": "惠康科技", "market": "SZ", "strategy_id": "ipo_subnew_contrarian",
+                    "event_type": "IPO_6M_INST_LOCKUP_CLEARING", "direction": "BUY", "beats_hurdle": True,
+                    "action_label": "可选配置 20% (过门槛)", "risk_tier_code": "HIGH_BETA_AGGRESSIVE",
+                    "risk_tier_badge": "⚡ 高弹性·高波动", "target_weight_pct": 20.0, "ref_amount_200w_wan": 40.0,
+                    "final_score": 68.2, "quant_score": 68.2, "current_price": 37.70,
+                    "suggested_buy_limit_price": 38.25, "gap_up_score_rule": "限价38.25",
+                    "entry_window": "建议 2026-12-02 09:30~09:40 限价 ≤¥38.25", "expected_holding_days": 15,
+                    "planned_exit_date": "2026-12-23", "occupied_days_label": "15 交易日",
+                    "expected_return_pct": 2.05, "return_interval_label": "-8.5% ~ +14.8% (80%区间)",
+                    "win_rate_pct": 63.6, "plain_reason": "测试信号",
+                }
+            ],
+            "upcoming_6m_unlocks": [],
+            "retail_frenzy_avoid": [],
+            "empirical_report": strat_live.load_empirical_report(),
+        }
+        ov_hit = eng.build_optional_ipo_overlay({"hold_positions": [], "target_action_date": "2026-12-01"}, radar_payload=fake_radar)
+        self.assertTrue(ov_hit["has_action"])
+        self.assertEqual(len(ov_hit["suggested_orders"]), 1)
+        ord0 = ov_hit["suggested_orders"][0]
+        self.assertLessEqual(float(ord0["weight_pct"]), 20.0)
+        for req_k in ("action_label", "risk_tier_badge", "ref_amount_200w_wan", "quant_score", "suggested_buy_limit_price", "expected_holding_days", "planned_exit_date", "expected_return_pct", "return_interval_label", "win_rate_pct"):
+            self.assertIn(req_k, ord0)
+
+        ov_empty = eng.build_optional_ipo_overlay({"hold_positions": [], "target_action_date": "2026-12-01"}, radar_payload={**fake_radar, "candidates": []})
+        self.assertFalse(ov_empty["has_action"])
+        self.assertIn("100%维持主策略持仓", ov_empty["summary"])
+
+        app = create_app()
+        client = TestClient(app)
+        before_pos = eng.get_portfolio_state()["positions"]
+        with patch("carbon_quant.api.app.build_ipo_subnew_radar_snapshot", return_value=fake_radar):
+            r_rad = client.get("/api/ipo-subnew/radar")
+            self.assertEqual(r_rad.status_code, 200)
+            self.assertEqual(r_rad.json()["strategy_id"], "ipo_subnew_contrarian")
+            r_ord = client.get("/api/portfolio/orders?include_optional_ipo=true")
+            self.assertEqual(r_ord.status_code, 200)
+            self.assertIn("optional_ipo_overlay", r_ord.json())
+            self.assertTrue(r_ord.json()["optional_ipo_overlay"]["has_action"])
+        after_pos = eng.get_portfolio_state()["positions"]
+        self.assertEqual(before_pos, after_pos)
+
+        # 5. V2 UI tab order & guards
+        v2_html = (Path(__file__).resolve().parents[1] / "carbon_quant" / "web" / "v2.html").read_text(encoding="utf-8")
+        self.assertNotIn("tab-backtest", v2_html)
+        i_home = v2_html.index('data-tab="tab-home"')
+        i_idx = v2_html.index('data-tab="tab-index-rebal"')
+        i_u3 = v2_html.index('data-tab="tab-u3-o6"')
+        i_ipo = v2_html.index('data-tab="tab-ipo-subnew"')
+        i_ops = v2_html.index('data-tab="tab-ops"')
+        self.assertLess(i_home, i_idx)
+        self.assertLess(i_idx, i_u3)
+        self.assertLess(i_u3, i_ipo)
+        self.assertLess(i_ipo, i_ops)
+        self.assertIn('id="v2ChkIncludeOptIpo"', v2_html)
+        self.assertIn('id="v2IpoCandidatesBody"', v2_html)
 
 
 if __name__ == "__main__":

@@ -6,11 +6,14 @@ let _v2Overview = null;
 let _v2Recs = [];
 let _v2OfficialFlows = null;
 let _v2HkRadar = null;
+let _v2IpoRadar = null;
 let _v2U3Dash = null;
 let _v2U3TopN = 5;
 let _v2LedgerTrack = 'combined';
 let _v2ChartView = 'all';
 let _v2TabFetchedAt = {};
+let _v2IncludeOptIpo = false;
+try { _v2IncludeOptIpo = localStorage.getItem('cq_include_opt_ipo') === '1'; } catch (_) {}
 
 const _esc = s => String(s || '')
   .replace(/&/g, '&amp;')
@@ -40,6 +43,10 @@ const EVENT_TYPE_CN = {
   FUTURES_BASIS: '股指期现套利日历',
   CALENDAR_BETA_ETF: '日历宽基效应 ETF',
   U3_O6_PICK: '全天候中小盘 O6 精选',
+  IPO_6M_INST_LOCKUP_CLEARING: '6个月网下机构解禁出清',
+  IPO_NEAR_ISSUE_WASHOUT: '次新破发/近发行价缩量洗盘',
+  IPO_6M_LOCKUP_WATCH: '6个月机构解禁观察哨',
+  IPO_NEAR_ISSUE_WATCH: '破发缩量潜伏观察哨',
 };
 
 const STATUS_CN = {
@@ -150,6 +157,13 @@ function switchV2Tab(tabId) {
     }
     if (!_v2Perf) loadV2Performance(false);
     else renderV2PerfCharts(_v2Perf);
+  } else if (tabId === 'tab-ipo-subnew') {
+    syncV2OptIpoControls();
+    if (!isFresh || !_v2IpoRadar) {
+      loadV2IpoRadar(false).then(() => {
+        _v2TabFetchedAt['tab-ipo-subnew'] = Date.now();
+      });
+    }
   } else if (tabId === 'tab-ops') {
     if (!isFresh) {
       loadV2OpsTab(false);
@@ -502,15 +516,71 @@ function renderV2Orders(os) {
   }
 
   sheet.innerHTML = html;
+  renderV2HomeOptionalIpo(os.optional_ipo_overlay);
   if (exitBox) {
     exitBox.innerHTML = buildExitGuidanceHtml(os.exit_guidance, 'v2HomeExitStrip', '退出预警与风险边界指引');
   }
   renderV2HomeMetrics();
 }
 
+function syncV2OptIpoControls() {
+  const chk = document.getElementById('v2ChkIncludeOptIpo');
+  if (chk) chk.checked = Boolean(_v2IncludeOptIpo);
+  const btn = document.getElementById('v2BtnToggleHomeIpo');
+  if (btn) btn.textContent = `联动纳入主页推荐：${_v2IncludeOptIpo ? '已开启' : '已关闭'}`;
+}
+
+function toggleV2OptionalIpo(explicitVal) {
+  _v2IncludeOptIpo = (explicitVal === undefined) ? !_v2IncludeOptIpo : Boolean(explicitVal);
+  try { localStorage.setItem('cq_include_opt_ipo', _v2IncludeOptIpo ? '1' : '0'); } catch (_) {}
+  syncV2OptIpoControls();
+  loadV2Orders(false);
+}
+
+function renderV2HomeOptionalIpo(ov) {
+  const box = document.getElementById('v2HomeOptIpoBox');
+  if (!box) return;
+  if (!_v2IncludeOptIpo || !ov) {
+    box.innerHTML = '';
+    return;
+  }
+  const orders = ov.suggested_orders || [];
+  if (!orders.length) {
+    box.innerHTML = `<div class="exit-strip status-clear" style="margin-top:12px;">
+      <div class="exit-head">
+        <span class="exit-title">可选策略 · 新股与次新股反转</span>
+        <span class="status-cell ok">暂无超越门槛买点</span>
+      </div>
+      <div class="cell-sub" style="margin-top:4px;color:var(--ink-primary);">${_esc(ov.summary || '今日暂无评分超越主策略门槛的新股错杀买点，建议100%维持主策略持仓')}（对比 ${_esc(ov.competing_strategy_label || '主策略')} 门槛 ${Number(ov.hurdle_score || 65.7).toFixed(1)} 分）</div>
+    </div>`;
+    return;
+  }
+  box.innerHTML = `<div class="paper-sheet" style="margin-top:14px;">
+    <div class="sec-head" style="margin-bottom:8px;">
+      <div>
+        <h3 class="block-h3" style="margin:0;">可选卫星增配 · 新股/次新深度错杀买点</h3>
+        <div class="cell-sub">${_esc(ov.summary || '')}</div>
+      </div>
+      <button type="button" class="text-action" onclick="switchV2Tab('tab-ipo-subnew')">进入新股专页</button>
+    </div>
+    <div class="table-scroll"><table>
+      <thead><tr><th>操作建议与分级</th><th>标的与现价</th><th>统一评分</th><th>买卖窗口与限价</th><th>15日预期与区间</th><th>依据</th></tr></thead>
+      <tbody>${orders.map(o => `<tr>
+        <td><span class="status-cell ok">${_esc(o.action_label)}</span>${renderRiskTierBadge(o.risk_tier_code, o.risk_tier_badge)}<div class="cell-sub tnum">200万约 ¥${Number(o.ref_amount_200w_wan || 0).toFixed(0)}万</div></td>
+        <td class="tnum"><div class="cell-main">${_esc(o.code)} ${_esc(o.name)}</div><div class="cell-sub">现价 ¥${Number(o.current_price || 0).toFixed(2)}</div></td>
+        <td class="tnum"><span class="score-num">${Number(o.quant_score || 0).toFixed(1)}</span> / 100<div class="cell-sub">全站统一期望口径</div></td>
+        <td class="tnum"><div>${_esc(o.entry_window || '--')}</div><div class="cell-sub">持有 ${o.expected_holding_days || 15} 交易日 · 退出 ${_esc(o.planned_exit_date || '--')}</div></td>
+        <td class="tnum"><div>${fmtSigned(o.expected_return_pct)}</div><div class="cell-sub">${_esc(o.return_interval_label || '-8.5% ~ +14.8%')} · 胜率 ${Number(o.win_rate_pct || 63.6).toFixed(0)}%</div></td>
+        <td class="cell-sub">${_esc(o.plain_reason || '')}</td>
+      </tr>`).join('')}</tbody>
+    </table></div>
+  </div>`;
+}
+
 async function loadV2Orders(forceRefresh = false) {
+  syncV2OptIpoControls();
   try {
-    const d = await apiJson(`/api/portfolio/orders?force_refresh=${forceRefresh ? 'true' : 'false'}`);
+    const d = await apiJson(`/api/portfolio/orders?force_refresh=${forceRefresh ? 'true' : 'false'}&include_optional_ipo=${_v2IncludeOptIpo ? 'true' : 'false'}`);
     renderV2Orders(d);
   } catch (e) {
     const sheet = document.getElementById('v2HomeOrdersSheet');
@@ -1801,6 +1871,163 @@ async function openV2ScoreHistModal(code, name, group = 'index_rebalance') {
   }
 }
 
+async function loadV2IpoRadar(forceRefresh = false) {
+  const mStrip = document.getElementById('v2IpoMetrics');
+  const hNote = document.getElementById('v2IpoHurdleNote');
+  const cBody = document.getElementById('v2IpoCandidatesBody');
+  const uBody = document.getElementById('v2IpoUnlockBody');
+  const aBox = document.getElementById('v2IpoAvoidBox');
+  const eBody = document.getElementById('v2IpoEmpBody');
+  if (!cBody) return;
+  syncV2OptIpoControls();
+  try {
+    const d = await apiJson(`/api/ipo-subnew/radar?force_refresh=${forceRefresh ? 'true' : 'false'}`);
+    _v2IpoRadar = d;
+    renderV2IpoRadar(d);
+    _v2TabFetchedAt['tab-ipo-subnew'] = Date.now();
+  } catch (e) {
+    if (cBody) cBody.innerHTML = `<tr><td colspan="6" style="color:var(--danger-ink);">加载新股次新雷达失败: ${_esc(e.message)}</td></tr>`;
+    if (mStrip) mStrip.innerHTML = '';
+    if (uBody) uBody.innerHTML = '';
+    if (aBox) aBox.innerHTML = '';
+    if (eBody) eBody.innerHTML = '';
+    if (hNote) hNote.textContent = '读取失败';
+  }
+}
+
+function renderV2IpoRadar(d) {
+  const mStrip = document.getElementById('v2IpoMetrics');
+  const hNote = document.getElementById('v2IpoHurdleNote');
+  const cBody = document.getElementById('v2IpoCandidatesBody');
+  const uBody = document.getElementById('v2IpoUnlockBody');
+  const aBox = document.getElementById('v2IpoAvoidBox');
+  const eBody = document.getElementById('v2IpoEmpBody');
+  const hc = d.hurdle_comparison || {};
+  const meta = d.strategy_meta || {};
+
+  if (mStrip) {
+    mStrip.innerHTML = `
+      <div class="metric-cell">
+        <div class="metric-label">8年单期实证超额 (扣28bp)</div>
+        <div class="metric-value up-num">+${Number(meta.excess_per_period_pct || 2.39).toFixed(2)}% / 15日</div>
+        <div class="metric-detail">独立样本 ${meta.sample_size || 445} 笔 · 胜率 ${Number(meta.win_rate_pct || 63.6).toFixed(1)}%</div>
+      </div>
+      <div class="metric-cell">
+        <div class="metric-label">统计显著性与多重检验</div>
+        <div class="metric-value">t = +${Number(meta.t_stat || 3.14).toFixed(2)}</div>
+        <div class="metric-detail">DSR 存活概率 ${(Number(meta.dsr_prob || 0.9867) * 100).toFixed(1)}% · 科学评分 ${Number(meta.scientific_score || 72.39).toFixed(1)}</div>
+      </div>
+      <div class="metric-cell">
+        <div class="metric-label">跨周期年度胜率</div>
+        <div class="metric-value up-num">7 / 7 年全正</div>
+        <div class="metric-detail">2020–2026 连续7年跑赢中证1000</div>
+      </div>
+      <div class="metric-cell">
+        <div class="metric-label">当前上位策略门槛</div>
+        <div class="metric-value">${Number(hc.hurdle_score || 65.7).toFixed(1)} 分</div>
+        <div class="metric-detail">${_esc(hc.competing_strategy_label || '主策略')} · 过门槛买点 ${hc.beats_hurdle_count || 0} 只</div>
+      </div>
+    `;
+  }
+  if (hNote) {
+    hNote.textContent = `${hc.rule_note || ''}（目标日 ${d.as_of_date || '--'} · 更新 ${d.generated_at_bj || '--'}）`;
+  }
+
+  const cands = d.candidates || [];
+  if (cBody) {
+    cBody.innerHTML = cands.map(c => {
+      const isBuy = c.direction === 'BUY';
+      const cls = c.beats_hurdle ? 'ok' : (isBuy ? 'info' : 'warn');
+      const wPct = Number(c.target_weight_pct || 0);
+      const refWan = Number(c.ref_amount_200w_wan || 0);
+      const limPx = Number(c.suggested_buy_limit_price || 0);
+      return `<tr>
+        <td>
+          <span class="status-cell ${cls}">${_esc(c.action_label || '观察待触发')}</span>${renderRiskTierBadge(c.risk_tier_code, c.risk_tier_badge)}
+          <div class="cell-sub tnum">${wPct > 0 ? `建议仓位 ${wPct}% (200万约 ¥${refWan.toFixed(0)}万)` : '暂不占用主仓资金'}</div>
+        </td>
+        <td class="tnum">
+          <div class="cell-main">${_esc(c.code)} ${_esc(c.name)}</div>
+          <div class="cell-sub">现价 ¥${Number(c.current_price || 0).toFixed(2)} · 上市第 ${c.tau || '--'} 天 · 较发行价 ${fmtSigned(c.rel_issue_pct)}</div>
+        </td>
+        <td class="tnum">
+          <div><span class="score-num">${Number(c.final_score || 0).toFixed(1)}</span> / 100</div>
+          <div class="cell-sub">全站统一期望口径 · ${_esc(mapEventCn(c.event_type))}</div>
+        </td>
+        <td class="tnum">
+          <div>${_esc(c.entry_window || '--')}</div>
+          ${limPx > 0 ? `<div class="limit-px-note">建议最高限价：¥${limPx.toFixed(2)}</div>` : ''}
+          <div class="cell-sub">预计持有 ${c.expected_holding_days || 15} 交易日 · 退出 ${_esc(c.planned_exit_date || '--')}</div>
+        </td>
+        <td class="tnum">
+          <div>预期超额 ${fmtSigned(c.expected_return_pct)}</div>
+          <div class="cell-sub">${_esc(c.return_interval_label || '-8.5% ~ +14.8% (80%区间)')} · 胜率 ${Number(c.win_rate_pct || 63.6).toFixed(1)}%</div>
+        </td>
+        <td class="cell-sub">${_esc(c.plain_reason || '')}</td>
+      </tr>`;
+    }).join('') || '<tr><td colspan="6">今日无符合条件的新股/次新候选与观察标的</td></tr>';
+  }
+
+  const lks = d.upcoming_6m_unlocks || [];
+  if (uBody) {
+    uBody.innerHTML = lks.map(u => `<tr>
+      <td><div class="cell-main">${_esc(u.code)} ${_esc(u.name)}</div><div class="cell-sub tnum">上市第 ${u.tau || '--'} 天 · 现价 ¥${Number(u.current_price || 0).toFixed(2)}</div></td>
+      <td class="tnum"><div>${_esc(u.free_trade_date || u.free_date || '--')}</div><div class="cell-sub">F+1 买点核验：${_esc(u.f_plus_1_date || '--')}</div></td>
+      <td class="tnum">${fmtSigned(u.rel_issue_pct)}</td>
+      <td class="tnum">${u.ex20_pct !== null && u.ex20_pct !== undefined ? fmtSigned(u.ex20_pct) : '--'} <div class="cell-sub">回撤 ${Number(u.dd_high_pct || 0).toFixed(1)}%</div></td>
+      <td class="tnum">${Number(u.turn_5d_pct || 0).toFixed(1)}% <div class="cell-sub">解禁约 ${Number(u.lift_cap_yi || 0).toFixed(2)} 亿</div></td>
+      <td>
+        <span class="status-cell ${u.qualifies_oversold ? 'ok' : 'warn'}">${u.qualifies_oversold ? '满足超跌低换手条件' : '未满足全部超跌门槛'}</span>
+        <div class="cell-sub" style="margin-top:4px;">${_esc(u.stage_label || '')}</div>
+      </td>
+    </tr>`).join('') || '<tr><td colspan="6">未来 60 日暂无首发 6 个月网下机构配售解禁排期</td></tr>';
+  }
+
+  const avoids = d.retail_frenzy_avoid || [];
+  if (aBox) {
+    aBox.innerHTML = avoids.length ? `<div class="exit-strip status-watch" style="margin-top:0;">
+      <div class="exit-head"><span class="exit-title">散户狂热新股（上市 1~15 日）与 12 个月原始股东解禁避雷清单</span></div>
+      <div class="cell-sub" style="margin-top:6px;color:var(--ink-primary);">
+        ${avoids.slice(0, 8).map(a => `<div><strong>${_esc(a.code)} ${_esc(a.name)}</strong>（现价 ¥${Number(a.current_price || 0).toFixed(2)}，距发行价 ${Number(a.rel_issue_pct || 0) >= 0 ? '+' : ''}${Number(a.rel_issue_pct || 0).toFixed(1)}%）：${_esc(a.avoid_reason)}</div>`).join('')}
+      </div>
+    </div>` : '';
+  }
+
+  const emp = d.empirical_report || {};
+  const hyps = emp.hypotheses_comparison || [];
+  const yrs = emp.yearly_breakdown || [];
+  if (eBody) {
+    const hypHtml = hyps.length ? `<div class="table-scroll" style="margin-bottom:16px;"><table>
+      <thead><tr><th>研究假设 / 交易规则</th><th>实证结论</th><th>样本数</th><th>月度聚类超额</th><th>t 检验</th><th>月度胜率</th><th>2023–26 超额</th></tr></thead>
+      <tbody>${hyps.map(h => {
+        const isOk = h.verdict === 'VALIDATED_POSITIVE';
+        const lbl = isOk ? '实证正超额' : (h.verdict === 'PLACEBO_NULL' ? '安慰剂无效' : '实证证伪陷阱');
+        return `<tr>
+          <td><strong>${_esc(h.hypothesis)}</strong></td>
+          <td><span class="status-cell ${isOk ? 'ok' : 'warn'}">${lbl}</span></td>
+          <td class="tnum">${h.n_trades || 0} (${h.months || 0}月)</td>
+          <td class="tnum">${fmtSigned(h.monthly_excess_pct)}</td>
+          <td class="tnum">${Number(h.t_stat || 0) >= 0 ? '+' : ''}${Number(h.t_stat || 0).toFixed(2)}</td>
+          <td class="tnum">${Number(h.monthly_win_rate_pct || 0).toFixed(1)}%</td>
+          <td class="tnum">${fmtSigned(h.recent_23_26_excess_pct)}</td>
+        </tr>`;
+      }).join('')}</tbody>
+    </table></div>` : '';
+
+    const yrHtml = yrs.length ? `<div class="table-scroll"><table>
+      <thead><tr><th>自然年度</th><th>去重交易笔数</th><th>单笔平均超额 (vs 中证1000)</th><th>绝对净收益 (扣28bp)</th><th>单笔胜率</th></tr></thead>
+      <tbody>${yrs.map(y => `<tr>
+        <td class="tnum"><strong>${y.year}</strong></td>
+        <td class="tnum">${y.n_trades}</td>
+        <td class="tnum">${fmtSigned(y.mean_excess_pct)}</td>
+        <td class="tnum">${fmtSigned(y.mean_net_pct)}</td>
+        <td class="tnum">${Number(y.trade_win_rate_pct || 0).toFixed(1)}%</td>
+      </tr>`).join('')}</tbody>
+    </table></div>` : '';
+    eBody.innerHTML = hypHtml + yrHtml || '<div class="cell-sub">暂无实证研究档案</div>';
+  }
+}
+
 async function refreshAllV2() {
   const btn = document.getElementById('v2BtnRefresh');
   if (btn) { btn.disabled = true; btn.textContent = '重算评分中...'; }
@@ -1814,10 +2041,12 @@ async function refreshAllV2() {
       loadV2Overview(),
       loadV2Recommendations(false),
       loadV2HkConnectRadar(false),
+      loadV2IpoRadar(true),
     ]);
     _v2TabFetchedAt['tab-home'] = Date.now();
     _v2TabFetchedAt['tab-u3-o6'] = Date.now();
     _v2TabFetchedAt['tab-index-rebal'] = Date.now();
+    _v2TabFetchedAt['tab-ipo-subnew'] = Date.now();
     if (btn) { btn.disabled = false; btn.textContent = '刷新实时评分'; }
   } catch (e) {
     if (btn) { btn.disabled = false; btn.textContent = '刷新实时评分'; }
@@ -1965,6 +2194,7 @@ async function loadV2OpsTab(forceRefresh = false) {
 
 // ── Boot ──
 (async function bootV2() {
+  syncV2OptIpoControls();
   await Promise.all([
     loadV2Orders(false),
     loadV2Performance(false),
@@ -1979,6 +2209,7 @@ async function loadV2OpsTab(forceRefresh = false) {
       loadV2OfficialFlows(false),
       loadV2Accuracy(false),
     ]).then(() => { _v2TabFetchedAt['tab-index-rebal'] = Date.now(); }),
+    loadV2IpoRadar(false).then(() => { _v2TabFetchedAt['tab-ipo-subnew'] = Date.now(); }),
     loadV2OpsTab(false),
   ]);
 })();

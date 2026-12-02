@@ -13,7 +13,12 @@ from carbon_quant.explorer import get_explorer_engine
 from carbon_quant.llm import get_llm_driver
 from carbon_quant.monitor import get_index_weight_monitor, get_portfolio_order_engine
 from carbon_quant.scoring import get_composer
-from carbon_quant.strategies import CSIRebalanceStrategy, HSTECHWeightCapStrategy, get_u3_midsmall_strategy
+from carbon_quant.strategies import (
+    CSIRebalanceStrategy,
+    HSTECHWeightCapStrategy,
+    get_ipo_subnew_strategy,
+    get_u3_midsmall_strategy,
+)
 from carbon_quant.strategies.hstech_weight_cap import get_hk_etf_redemption_and_drift_status
 from carbon_quant.universes import get_index_registry
 
@@ -564,6 +569,7 @@ def warm_all_web_snapshots(
     _run_step("u3_dashboard_top5", lambda: build_u3_default_dashboard_snapshot(cache, force_refresh=force_refresh, allow_swr=False, recompute_u3=False))
     _run_step("overview", lambda: build_overview_snapshot(cache, force_refresh=force_refresh, allow_swr=False))
     _run_step("hk_connect_radar", lambda: build_hk_connect_radar_snapshot(cache, force_refresh=force_refresh, allow_swr=False))
+    _run_step("ipo_subnew_radar", lambda: build_ipo_subnew_radar_snapshot(cache, force_refresh=force_refresh, allow_swr=False))
     _run_step("accuracy_ensemble", lambda: build_accuracy_snapshot(cache, model_type="ensemble", force_refresh=False, allow_swr=False))
     _run_step("data_freshness", lambda: build_data_freshness_snapshot(cache, force_refresh=force_refresh, allow_swr=False))
     _run_step("explorer_campaigns", lambda: build_explorer_campaigns_snapshot(cache, force_refresh=force_refresh, allow_swr=False))
@@ -898,6 +904,37 @@ def build_hk_connect_radar_snapshot(
         tag=tag,
         builder=_build,
         max_age_sec=120.0,
+        force_refresh=force_refresh,
+        allow_stale_revalidate=allow_swr,
+        schema_prefix="v1|",
+    )
+
+
+def build_ipo_subnew_radar_snapshot(
+    snap_cache: Optional[StaticSnapshotCache] = None,
+    force_refresh: bool = False,
+    allow_swr: bool = True,
+) -> Dict[str, Any]:
+    cache = snap_cache or get_snapshot_cache()
+    hub = get_data_hub()
+    t_ctx = hub.resolve_action_trading_context()
+    action_iso = str(t_ctx["target_action_date"])
+    sess_b = session_bucket(t_ctx)
+    tag = f"v1|{action_iso}|{sess_b}"
+    max_age = 180.0 if sess_b == "LIVE" else 1800.0
+
+    def _build() -> Dict[str, Any]:
+        return get_ipo_subnew_strategy().build_live_optional_radar(
+            as_of_date=action_iso,
+            allow_live_quotes=(sess_b == "LIVE" or force_refresh),
+            allow_cninfo_live=False,
+        )
+
+    return cache.get_or_build(
+        "ipo_subnew_radar",
+        tag=tag,
+        builder=_build,
+        max_age_sec=max_age,
         force_refresh=force_refresh,
         allow_stale_revalidate=allow_swr,
         schema_prefix="v1|",

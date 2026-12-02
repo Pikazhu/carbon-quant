@@ -79,6 +79,7 @@ from carbon_quant.strategies import (
     DividendFCFQualityStrategy,
     HSTECHWeightCapStrategy,
     IndexWeightAdjustStrategy,
+    IPOSubNewContrarianStrategy,
     LLMSemanticCatalystStrategy,
     PEADEarningsDriftStrategy,
     ShareBuybackEventStrategy,
@@ -319,6 +320,34 @@ DEFAULT_STRATEGY_SCORECARD: Dict[str, Dict[str, Any]] = {
         "best_params": {},
         "oos_metrics": {"note": "缺少全样本历史回购公告表，仅用于多策略共振加分，禁止单独主导荐股"},
     },
+    "ipo_subnew_contrarian": {
+        "strategy_id": "ipo_subnew_contrarian",
+        "display_name": "注册制新股次新·散户退潮错杀反转策略 (可选卫星)",
+        "scientific_score": 72.4,
+        "recommended_weight": 0.04,
+        "empirical_expected_ret_pct": 2.43,
+        "empirical_excess_ret_pct": 2.05,
+        "empirical_win_rate_pct": 63.6,
+        "empirical_worst_period_pct": -10.8,
+        "empirical_hold_days": 15.0,
+        "t_stat": 3.14,
+        "dsr_prob": 0.987,
+        "sample_size": 445,
+        "status": "VALIDATED_OPTIONAL_SATELLITE",
+        "best_params": {
+            "lk_pre20_ex_max": -0.07,
+            "lk_rel_iss_max": 0.90,
+            "lk_turn_max": 8.0,
+            "wash_rel_iss_max": 0.25,
+            "wash_ex5_max": -0.10,
+            "wash_turn_max": 5.5,
+            "hold_days": 15,
+        },
+        "oos_metrics": {
+            "years": 7,
+            "regime": "2019-2026 1,359只注册制新股严格PIT实证 (7/7年正超额 · 6m机构配售F+1解禁+破发缩量洗盘 · 扣28bp)",
+        },
+    },
 }
 
 
@@ -340,6 +369,7 @@ class MultiStrategyComposer:
         self.calendar_strat = CalendarStyleRotationStrategy(self.hub)
         self.div_fcf_strat = DividendFCFQualityStrategy(self.hub)
         self.hstech_strat = HSTECHWeightCapStrategy(self.hub)
+        self.ipo_subnew_strat = IPOSubNewContrarianStrategy(self.hub)
         self.chip_strat = ChipConcentrationStrategy(self.hub)
         self.pead_strat = PEADEarningsDriftStrategy(self.hub)
         self.momentum_strat = CrossSectionalMomentumStrategy(self.hub)
@@ -535,6 +565,7 @@ class MultiStrategyComposer:
         enable_llm_semantic_top_n: int = 0,
         top_k: int = 25,
         target_indices: Tuple[str, ...] = ("000300", "000905"),
+        enable_optional_ipo: bool = False,
     ) -> Dict[str, Any]:
         """
         Generates the unified multi-strategy ranked stock recommendation table where EVERY
@@ -607,6 +638,13 @@ class MultiStrategyComposer:
                         all_by_code.setdefault(s.code, []).append(s)
                 except Exception:
                     continue
+
+        if enable_optional_ipo:
+            try:
+                for s in self.ipo_subnew_strat.generate_signals(include_watch=False, top_n=6, allow_live_quotes=False):
+                    all_by_code.setdefault(s.code, []).append(s)
+            except Exception:
+                pass
 
         # Optional live LLM semantic overlay on top candidates
         semantic_cards = {}
@@ -705,6 +743,7 @@ class MultiStrategyComposer:
             "u3_midsmall_multifactor": "QUANT_ML_TREND",
             "cross_sectional_momentum": "QUANT_ML_TREND",
             "calendar_style_rotation": "QUANT_ML_TREND",
+            "ipo_subnew_contrarian": "SUBNEW_CONTRARIAN",
         }
         live_q_gap_map: Dict[str, Dict[str, Any]] = {}
         try:
@@ -1052,7 +1091,7 @@ class MultiStrategyComposer:
             is_etf_c = c_str.startswith(("51", "56", "58", "159"))
             if is_etf_c or (str(primary.index_code) == "000300" and is_official_conf and wr_eff >= 62.0 and not c_str.startswith(("688", "689", "300", "301"))):
                 risk_tier_code, risk_tier_badge = "LOW_VOL_STEADY", "🛡️ 稳健高胜率"
-            elif c_str.startswith(("688", "689", "300", "301")) or abs(worst_per_val) >= 9.0 or primary.strategy_id == "u3_midsmall_multifactor":
+            elif c_str.startswith(("688", "689", "300", "301")) or abs(worst_per_val) >= 9.0 or primary.strategy_id in ("u3_midsmall_multifactor", "ipo_subnew_contrarian"):
                 risk_tier_code, risk_tier_badge = "HIGH_BETA_AGGRESSIVE", "⚡ 高弹性·高波动"
             else:
                 risk_tier_code, risk_tier_badge = "BALANCED_CORE", "⚖️ 均衡性价比"
@@ -1503,6 +1542,7 @@ class MultiStrategyComposer:
         target_indices: Tuple[str, ...] = ("000300", "000905"),
         force_refresh: bool = False,
         trigger_reason: str = "on_demand_cache_miss",
+        enable_optional_ipo: bool = False,
     ) -> Dict[str, Any]:
         """
         Cache-First Instant Read Architecture with Stale-While-Revalidate (SWR):
@@ -1518,6 +1558,16 @@ class MultiStrategyComposer:
         cur_vid = str(cur_w.get("version_id", ""))
         now_utc = datetime.now(timezone.utc)
         rec_lock_key = f"{selection_mode}|{indices_key}|{1 if enable_companion_strategies else 0}"
+
+        if enable_optional_ipo:
+            return self.build_recommendations(
+                selection_mode=selection_mode,
+                enable_companion_strategies=enable_companion_strategies,
+                enable_llm_semantic_top_n=enable_llm_semantic_top_n,
+                top_k=top_k,
+                target_indices=eff_indices,
+                enable_optional_ipo=True,
+            )
 
         if not force_refresh and enable_llm_semantic_top_n == 0:
             cached = self.hub.get_recommendation_cache(selection_mode, indices_key, enable_companion_strategies, top_k)

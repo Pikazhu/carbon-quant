@@ -7,6 +7,7 @@ from .csi_rebalance import CSIRebalanceStrategy, PredictionAccuracySummary
 from .dividend_fcf_quality import DividendFCFQualityStrategy
 from .futures_basis_calendar import FuturesBasisCalendarStrategy
 from .hstech_weight_cap import HSTECHWeightCapStrategy
+from .ipo_subnew_contrarian import IPOSubNewContrarianStrategy, get_ipo_subnew_strategy
 from .momentum import CrossSectionalMomentumStrategy
 from .pead_earnings import PEADEarningsDriftStrategy
 from .semantic_alpha import LLMSemanticCatalystStrategy
@@ -26,6 +27,8 @@ __all__ = [
     "DividendFCFQualityStrategy",
     "FuturesBasisCalendarStrategy",
     "HSTECHWeightCapStrategy",
+    "IPOSubNewContrarianStrategy",
+    "get_ipo_subnew_strategy",
     "ChipConcentrationStrategy",
     "PEADEarningsDriftStrategy",
     "CrossSectionalMomentumStrategy",
