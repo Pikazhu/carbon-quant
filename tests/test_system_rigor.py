@@ -2689,6 +2689,47 @@ class TestCarbonQuantRigor(unittest.TestCase):
         self.assertFalse(
             any(b.get("key") == "resonance" for b in ((by_opt["001238"].get("scenario_forecast") or {}).get("breakdown") or []))
         )
+        # 3b. Active 10-strategy panorama + demoted 4 strategies + zero truncation under small top_k
+        pan = out_default.get("active_strategy_panorama") or []
+        dem = out_default.get("demoted_inactive_strategies") or []
+        self.assertEqual(len(pan), 10)
+        self.assertEqual(len(dem), 4)
+        pan_ids = {p["strategy_id"]: p for p in pan}
+        for exp_sid in (
+            "csi_index_rebalance",
+            "csi1000_rebalance_flow",
+            "index_weight_adjust",
+            "star50_chinext_rebal",
+            "hstech_weight_cap",
+            "u3_midsmall_multifactor",
+            "ipo_subnew_contrarian",
+            "calendar_style_rotation",
+            "dividend_fcf_quality",
+            "pead_earnings_drift",
+        ):
+            self.assertIn(exp_sid, pan_ids)
+        self.assertGreaterEqual(len(pan_ids["star50_chinext_rebal"]["top_rows"]), 1)
+        self.assertEqual(pan_ids["star50_chinext_rebal"]["top_rows"][0]["code"], "688041")
+        with patch.object(comp.rebalance_strat, "generate_cycle_signals", return_value=[sig_csi, sig_240]), \
+             patch.object(comp.weight_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.star50_strat, "generate_signals", return_value=[sig_star]), \
+             patch.object(comp.csi1000_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.u3_strat, "generate_signals", return_value=[sig_u3]), \
+             patch.object(comp.calendar_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.div_fcf_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.hstech_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.chip_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.pead_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.momentum_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.buyback_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.ipo_subnew_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.risk_overlay, "evaluate_batch", return_value=fake_risk), \
+             patch.object(comp.hub, "get_live_quotes", return_value={}):
+            out_small = comp.build_recommendations(enable_companion_strategies=True, top_k=1)
+        small_pan = {p["strategy_id"]: p for p in out_small["active_strategy_panorama"]}
+        self.assertLess(len(out_small["recommendations"]), 4)
+        self.assertNotIn("688041", {r["code"] for r in out_small["recommendations"]})
+        self.assertEqual(small_pan["star50_chinext_rebal"]["top_rows"][0]["code"], "688041")
 
         # 4. Read-only optional order overlay + API contract + zero SQLite mutation
         eng = PortfolioOrderEngine()
@@ -2735,10 +2776,14 @@ class TestCarbonQuantRigor(unittest.TestCase):
             r_rad = client.get("/api/ipo-subnew/radar")
             self.assertEqual(r_rad.status_code, 200)
             self.assertEqual(r_rad.json()["strategy_id"], "ipo_subnew_contrarian")
-            r_ord = client.get("/api/portfolio/orders?include_optional_ipo=true")
-            self.assertEqual(r_ord.status_code, 200)
-            self.assertIn("optional_ipo_overlay", r_ord.json())
-            self.assertTrue(r_ord.json()["optional_ipo_overlay"]["has_action"])
+            # Default /api/portfolio/orders now enables IPO overlay automatically
+            r_ord_def = client.get("/api/portfolio/orders")
+            self.assertEqual(r_ord_def.status_code, 200)
+            self.assertIn("optional_ipo_overlay", r_ord_def.json())
+            self.assertTrue(r_ord_def.json()["optional_ipo_overlay"]["has_action"])
+            r_ord_off = client.get("/api/portfolio/orders?include_optional_ipo=false")
+            self.assertEqual(r_ord_off.status_code, 200)
+            self.assertNotIn("optional_ipo_overlay", r_ord_off.json())
         after_pos = eng.get_portfolio_state()["positions"]
         self.assertEqual(before_pos, after_pos)
 
@@ -2754,8 +2799,10 @@ class TestCarbonQuantRigor(unittest.TestCase):
         self.assertLess(i_idx, i_u3)
         self.assertLess(i_u3, i_ipo)
         self.assertLess(i_ipo, i_ops)
-        self.assertIn('id="v2ChkIncludeOptIpo"', v2_html)
+        self.assertIn('id="v2ChkIncludeOptIpo" checked', v2_html)
         self.assertIn('id="v2IpoCandidatesBody"', v2_html)
+        self.assertIn('id="v2SelRecStrategy"', v2_html)
+        self.assertIn('id="v2ActivePanoramaBox"', v2_html)
 
         # 6. Empirical JSON sections, +18% TP rule, and orthogonal diagnostics
         emp_json = strat_live.load_empirical_report()

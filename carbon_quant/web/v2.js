@@ -3,7 +3,10 @@
 let _v2Orders = null;
 let _v2Perf = null;
 let _v2Overview = null;
+let _v2RecBundle = null;
 let _v2Recs = [];
+let _v2DisplayedRecs = [];
+let _v2RecStrategyFilter = 'ALL';
 let _v2OfficialFlows = null;
 let _v2HkRadar = null;
 let _v2IpoRadar = null;
@@ -12,8 +15,10 @@ let _v2U3TopN = 5;
 let _v2LedgerTrack = 'combined';
 let _v2ChartView = 'all';
 let _v2TabFetchedAt = {};
-let _v2IncludeOptIpo = false;
-try { _v2IncludeOptIpo = localStorage.getItem('cq_include_opt_ipo') === '1'; } catch (_) {}
+let _v2IncludeOptIpo = true;
+try {
+  if (localStorage.getItem('cq_include_ipo_v2') === '0') _v2IncludeOptIpo = false;
+} catch (_) {}
 
 const _esc = s => String(s || '')
   .replace(/&/g, '&amp;')
@@ -51,13 +56,42 @@ const EVENT_TYPE_CN = {
 
 const STATUS_CN = {
   VALIDATED_CHAMPION: '核心主力策略',
+  VALIDATED_CORE: '核心实证有效',
   VALIDATED: '实证有效',
   VALIDATED_RESEARCH: '实证有效(辅助)',
+  VALIDATED_YEAR_ROUND: '全天候有效',
+  VALIDATED_SATELLITE: '卫星有效策略',
+  VALIDATED_SEASONAL: '季节窗口有效',
+  VALIDATED_OPTIONAL_SATELLITE: '正交盲区卫星',
   VALIDATED_COMPANION: '日常补充策略',
   VALIDATED_BENCHMARK: '基准对照',
+  WEAK_DEMOTED: '已自动冻结(仅观察)',
+  UNVERIFIED_SATELLITE: '样本不足(仅观察)',
   WATCH_ONLY: '仅观察控风险',
   CONSOLIDATE_NEEDED: '样本待补',
 };
+
+const STRATEGY_LABEL_CN = {
+  csi_index_rebalance: '沪深300 / 中证500 半年度调仓',
+  csi1000_rebalance_flow: '中证1000 纯新进调仓',
+  index_weight_adjust: '沪深300/500 分散解禁靠档上调',
+  star50_chinext_rebal: '科创50 / 创业板指调仓',
+  hstech_weight_cap: '港股通恒生科技季检调权',
+  u3_midsmall_multifactor: '全天候中小盘多因子 O6',
+  ipo_subnew_contrarian: '注册制新股次新反转',
+  calendar_style_rotation: '法定披露日历·宽基 ETF 轮动',
+  dividend_fcf_quality: '红利自由现金流低波多因子',
+  pead_earnings_drift: '财报超预期跳空漂移',
+  chip_concentration: '股东户数骤降(已冻结)',
+  cross_sectional_momentum: '低波趋势多因子(已冻结)',
+  share_buyback_event: '回购注销事件(已冻结)',
+  pv_rebalance_ml: '调仓量价ML实验(已冻结)',
+};
+
+function mapStrategyLabelCn(sid) {
+  const k = String(sid || '');
+  return STRATEGY_LABEL_CN[k] || k;
+}
 
 const HARVEST_MODE_CN = {
   E2_E1_FRONT_HARVEST: '到期策略：E-2~E-1 提前逢高兑现',
@@ -532,7 +566,7 @@ function syncV2OptIpoControls() {
 
 function toggleV2OptionalIpo(explicitVal) {
   _v2IncludeOptIpo = (explicitVal === undefined) ? !_v2IncludeOptIpo : Boolean(explicitVal);
-  try { localStorage.setItem('cq_include_opt_ipo', _v2IncludeOptIpo ? '1' : '0'); } catch (_) {}
+  try { localStorage.setItem('cq_include_ipo_v2', _v2IncludeOptIpo ? '1' : '0'); } catch (_) {}
   syncV2OptIpoControls();
   loadV2Orders(false);
 }
@@ -548,8 +582,11 @@ function renderV2HomeOptionalIpo(ov) {
   if (!orders.length) {
     box.innerHTML = `<div class="exit-strip status-clear" style="margin-top:12px;">
       <div class="exit-head">
-        <span class="exit-title">可选策略 · 新股与次新股反转</span>
-        <span class="status-cell ok">暂无超越门槛买点</span>
+        <span class="exit-title">新股次新反转卫星（已默认开启）</span>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <span class="status-cell ok">值守中·暂无过门槛买点</span>
+          <button type="button" class="text-action" onclick="switchV2Tab('tab-ipo-subnew')">查看解禁与潜伏池</button>
+        </div>
       </div>
       <div class="cell-sub" style="margin-top:4px;color:var(--ink-primary);">${_esc(ov.summary || '今日暂无评分超越主策略门槛的新股错杀买点，建议100%维持主策略持仓')}（对比 ${_esc(ov.competing_strategy_label || '主策略')} 门槛 ${Number(ov.hurdle_score || 65.7).toFixed(1)} 分）</div>
     </div>`;
@@ -558,21 +595,24 @@ function renderV2HomeOptionalIpo(ov) {
   box.innerHTML = `<div class="paper-sheet" style="margin-top:14px;">
     <div class="sec-head" style="margin-bottom:8px;">
       <div>
-        <h3 class="block-h3" style="margin:0;">可选卫星增配 · 新股/次新深度错杀买点</h3>
+        <h3 class="block-h3" style="margin:0;">卫星增配 · 新股/次新深度错杀买点</h3>
         <div class="cell-sub">${_esc(ov.summary || '')}</div>
       </div>
       <button type="button" class="text-action" onclick="switchV2Tab('tab-ipo-subnew')">进入新股专页</button>
     </div>
     <div class="table-scroll"><table>
       <thead><tr><th>操作建议与分级</th><th>标的与现价</th><th>统一评分</th><th>买卖窗口与限价</th><th>15日预期与区间</th><th>依据</th></tr></thead>
-      <tbody>${orders.map(o => `<tr>
-        <td><span class="status-cell ok">${_esc(o.action_label)}</span>${renderRiskTierBadge(o.risk_tier_code, o.risk_tier_badge)}<div class="cell-sub tnum">200万约 ¥${Number(o.ref_amount_200w_wan || 0).toFixed(0)}万</div></td>
-        <td class="tnum"><div class="cell-main">${_esc(o.code)} ${_esc(o.name)}</div><div class="cell-sub">现价 ¥${Number(o.current_price || 0).toFixed(2)}</div></td>
-        <td class="tnum"><span class="score-num">${Number(o.quant_score || 0).toFixed(1)}</span> / 100<div class="cell-sub">全站统一期望口径</div></td>
-        <td class="tnum"><div>${_esc(o.entry_window || '--')}</div><div class="cell-sub">持有 ${o.expected_holding_days || 15} 交易日 · 退出 ${_esc(o.planned_exit_date || '--')}</div></td>
-        <td class="tnum"><div>${fmtSigned(o.expected_return_pct)}</div><div class="cell-sub">${_esc(o.return_interval_label || '-8.5% ~ +14.8%')} · 胜率 ${Number(o.win_rate_pct || 63.6).toFixed(0)}%</div></td>
-        <td class="cell-sub">${_esc(o.plain_reason || '')}</td>
-      </tr>`).join('')}</tbody>
+      <tbody>${orders.map(o => {
+        const limHtml = o.suggested_buy_limit_price ? `<div class="limit-px-note">限价 ≤¥${Number(o.suggested_buy_limit_price).toFixed(2)}</div>` : '';
+        return `<tr>
+          <td><span class="status-cell ok">${_esc(o.action_label)}</span>${renderRiskTierBadge(o.risk_tier_code, o.risk_tier_badge)}<div class="cell-sub tnum">200万约 ¥${Number(o.ref_amount_200w_wan || 0).toFixed(0)}万</div></td>
+          <td class="tnum"><div class="cell-main">${_esc(o.code)} ${_esc(o.name)}</div><div class="cell-sub">现价 ¥${Number(o.current_price || 0).toFixed(2)}</div></td>
+          <td class="tnum"><span class="score-num">${Number(o.quant_score || 0).toFixed(1)}</span> / 100<div class="cell-sub">全站统一期望口径</div></td>
+          <td class="tnum"><div>${_esc(o.entry_window || '--')}</div>${limHtml}<div class="cell-sub">持有 ${o.expected_holding_days || 15} 交易日 · 退出 ${_esc(o.planned_exit_date || '--')}</div></td>
+          <td class="tnum"><div>${fmtSigned(o.expected_return_pct)}</div><div class="cell-sub">${_esc(o.return_interval_label || '-8.5% ~ +14.8%')} · 胜率 ${Number(o.win_rate_pct || 63.6).toFixed(0)}%</div></td>
+          <td class="cell-sub">${_esc(o.plain_reason || '')}</td>
+        </tr>`;
+      }).join('')}</tbody>
     </table></div>
   </div>`;
 }
@@ -1118,73 +1158,216 @@ async function loadV2Overview() {
   }
 }
 
-async function loadV2Recommendations(forceRefresh = false) {
+function setV2RecStrategyFilter(stratId) {
+  _v2RecStrategyFilter = String(stratId || 'ALL');
+  renderV2RecStrategyControls();
+  renderV2RecommendationsTable();
+}
+
+function jumpToV2StrategyView(stratId, targetTab = 'tab-index-rebal') {
+  if (targetTab && targetTab !== 'tab-index-rebal') {
+    switchV2Tab(targetTab);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    return;
+  }
+  _v2RecStrategyFilter = String(stratId || 'ALL');
+  switchV2Tab('tab-index-rebal');
+  renderV2RecStrategyControls();
+  renderV2RecommendationsTable();
+  setTimeout(() => {
+    const el = document.getElementById('v2RecStrategyPills') || document.getElementById('v2SelRecStrategy');
+    if (el && el.scrollIntoView) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, 80);
+}
+
+function renderV2RecStrategyControls() {
+  const sel = document.getElementById('v2SelRecStrategy');
+  const pillsBox = document.getElementById('v2RecStrategyPills');
+  const banner = document.getElementById('v2RecFilterBanner');
+  const pan = (_v2RecBundle && _v2RecBundle.active_strategy_panorama) || [];
+  const composerPan = pan.filter(p => p.filter_mode === 'composer');
+  const totAll = Number((_v2RecBundle && _v2RecBundle.total_candidates) || _v2Recs.length || 0);
+
+  if (sel) {
+    const opts = [`<option value="ALL">全部综合前 24 名 (全市场共 ${_esc(totAll)} 只)</option>`].concat(
+      composerPan.map(p => {
+        const cntTxt = `${Number(p.total_count || 0)}只${Number(p.total_count || 0) === 0 ? '·空窗' : ''}`;
+        return `<option value="${_esc(p.strategy_id)}">${_esc(p.short_pill || p.title_cn)} (${cntTxt})</option>`;
+      })
+    );
+    sel.innerHTML = opts.join('');
+    sel.value = _v2RecStrategyFilter;
+  }
+
+  if (pillsBox) {
+    const pillList = [
+      `<button type="button" class="strat-pill ${_v2RecStrategyFilter === 'ALL' ? 'active' : ''}" onclick="setV2RecStrategyFilter('ALL')">全部综合 Top 24 <span class="strat-pill-count">${totAll}</span></button>`,
+    ].concat(
+      composerPan.map(p => {
+        const cnt = Number(p.total_count || 0);
+        const cls = _v2RecStrategyFilter === p.strategy_id ? 'active' : (cnt === 0 ? 'muted' : '');
+        const scTxt = p.top_score !== null && p.top_score !== undefined ? `·${Number(p.top_score).toFixed(0)}分` : '';
+        return `<button type="button" class="strat-pill ${cls}" title="${_esc(p.window_note_cn || p.title_cn)}" onclick="setV2RecStrategyFilter('${_esc(p.strategy_id)}')">${_esc(p.short_pill || p.title_cn)} <span class="strat-pill-count">${cnt}${scTxt}</span></button>`;
+      }),
+      [
+        `<button type="button" class="strat-pill link-pill" onclick="switchV2Tab('tab-u3-o6')">全天候 O6 专页 →</button>`,
+        `<button type="button" class="strat-pill link-pill" onclick="switchV2Tab('tab-ipo-subnew')">新股次新专页 →</button>`,
+      ]
+    );
+    pillsBox.innerHTML = pillList.join('');
+  }
+
+  if (banner) {
+    if (_v2RecStrategyFilter === 'ALL') {
+      const hiddenActive = composerPan.filter(p => Number(p.total_count || 0) > 0 && Number(p.min_overall_rank || 0) > 24);
+      if (hiddenActive.length) {
+        banner.innerHTML = `<div class="exit-strip status-clear" style="margin:0 0 12px 0;">
+          <div class="cell-sub" style="color:var(--ink-primary);">
+            <strong>为什么下面很多已激活策略默认榜里看不到？</strong> 当前综合总榜前 24 名被沪深300/500高分新进股占满；以下已激活策略今日实际已生成候选，点击上方胶囊即可直达：
+            ${hiddenActive.map(p => `<strong>${_esc(p.short_pill)}</strong>(${p.total_count}只·起排#${p.min_overall_rank})`).join('、')}。
+          </div>
+        </div>`;
+      } else {
+        banner.innerHTML = '';
+      }
+    } else {
+      const hit = composerPan.find(p => p.strategy_id === _v2RecStrategyFilter);
+      if (hit) {
+        banner.innerHTML = `<div class="exit-strip ${Number(hit.total_count || 0) > 0 ? 'status-clear' : 'status-watch'}" style="margin:0 0 12px 0;">
+          <div class="exit-head">
+            <span class="exit-title">${_esc(hit.title_cn)}（${_esc(hit.role_cn)} · 科学评分 ${Number(hit.scientific_score || 0).toFixed(1)}）</span>
+            <span class="status-cell ${Number(hit.total_count || 0) > 0 ? 'ok' : 'warn'}">${Number(hit.total_count || 0) > 0 ? `今日候选 ${hit.total_count} 只 / 建议买入 ${hit.buy_count || 0} 只` : '当前窗口无买入标的'}</span>
+          </div>
+          <div class="cell-sub" style="margin-top:4px;color:var(--ink-primary);">${_esc(hit.window_note_cn || '')}</div>
+        </div>`;
+      } else {
+        banner.innerHTML = '';
+      }
+    }
+  }
+}
+
+function renderV2RecommendationsTable() {
   const tbody = document.getElementById('v2IdxSignalsBody');
   const thProb = document.getElementById('v2ThIdxProb');
   if (!tbody) return;
+  const d = _v2RecBundle || {};
+  const pan = d.active_strategy_panorama || [];
+
+  const heldSet = new Set(
+    ((_v2Orders && _v2Orders.hold_positions) || []).map(x => String(x.code))
+      .concat(((_v2Orders && _v2Orders.sell_orders) || []).map(x => String(x.code)))
+  );
+
+  let rowsToRender = [];
+  if (_v2RecStrategyFilter === 'ALL') {
+    rowsToRender = (_v2Recs || []).filter((r, idx) => {
+      const isHeldMark = Boolean(r.included_for_active_holding || heldSet.has(String(r.code)));
+      return idx < 24 || isHeldMark;
+    });
+  } else {
+    const panEntry = pan.find(p => p.strategy_id === _v2RecStrategyFilter);
+    if (panEntry && Array.isArray(panEntry.top_rows) && panEntry.top_rows.length) {
+      rowsToRender = panEntry.top_rows;
+    } else {
+      rowsToRender = (_v2Recs || []).filter(r =>
+        String(r.strategy_id || '') === _v2RecStrategyFilter
+        || (Array.isArray(r.contributing_strategies) && r.contributing_strategies.includes(_v2RecStrategyFilter))
+      );
+    }
+  }
+  _v2DisplayedRecs = rowsToRender;
+
+  if (thProb) thProb.textContent = '操作建议与仓位 (200万)';
+  const cleanTxt = s => String(s || '').replace(/[\u{1F300}-\u{1FAFF}✅⚠️🔴🟡🟢]/gu, '').trim();
+
+  if (!rowsToRender.length) {
+    const panEntry = pan.find(p => p.strategy_id === _v2RecStrategyFilter);
+    const emptyMsg = panEntry
+      ? `${panEntry.title_cn}：${panEntry.window_note_cn || '当前窗口暂无满足门槛的候选标的。'}`
+      : '当前筛选下暂无候选标的';
+    tbody.innerHTML = `<tr><td colspan="8" style="color:var(--ink-secondary);padding:18px 12px;">${_esc(emptyMsg)}</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = rowsToRender.map((r, idx) => {
+    const isHeldMark = Boolean(r.included_for_active_holding || heldSet.has(String(r.code)));
+    const ex = r.extra || {};
+    const sf = r.scenario_forecast || {};
+    const sp = r.sell_plan || {};
+    const ev = (sf && sf.expected_excess_pct !== undefined) ? sf.expected_excess_pct : r.expected_return_pct;
+    const isOffRow = Boolean(r.is_official_confirmed || ex.is_official_announced || Number(r.inclusion_prob) >= 0.999);
+    const ex2Val = Number(r.recent_2d_excess_pct ?? ex.recent_2d_excess_pct ?? 0);
+    const spikeTag = ex2Val > 5.0 ? `<div class="cell-sub tnum" style="color:var(--warn-ink);">近2日超额 ${fmtSigned(ex2Val)} (防追高)</div>` : '';
+    const isBuy = String(r.direction || '').includes('BUY');
+    const posPct = Number(r.suggested_position_pct || 0);
+    const refWan200 = posPct * 2.0;
+    const actLabel = isHeldMark ? '持有 / 顺延核查' : (isBuy ? (String(r.direction) === 'STRONG_BUY' ? '强烈建议买入' : '建议买入') : (String(r.direction) === 'VETOED_AVOID' ? '否决规避' : '观察暂不买'));
+    const actCls = isBuy || isHeldMark ? 'ok' : 'warn';
+    const posNote = posPct > 0
+      ? `<div class="cell-sub tnum">参考仓位 ${posPct.toFixed(1).replace(/\.0$/, '')}% (200万约 ¥${refWan200.toFixed(1).replace(/\.0$/, '')}万)</div>`
+      : `<div class="cell-sub">${isOffRow ? '官方确认·评分/赔率暂未达买点' : `纳入概率 ${(Number(r.inclusion_prob || 0) * 100).toFixed(1)}%`}</div>`;
+    const actionCell = `<span class="status-cell ${actCls}">${_esc(actLabel)}</span>${posNote}${spikeTag}`;
+
+    const inc = (sf && sf.included) || {};
+    const rngTxt = (inc.ci90_low_pct !== undefined && inc.ci90_high_pct !== undefined)
+      ? `${Number(inc.ci90_low_pct).toFixed(1)}% ~ ${Number(inc.ci90_high_pct) >= 0 ? '+' : ''}${Number(inc.ci90_high_pct).toFixed(1)}%`
+      : (sf.ci90_low_pct !== undefined && sf.ci90_high_pct !== undefined
+          ? `${Number(sf.ci90_low_pct).toFixed(1)}% ~ ${Number(sf.ci90_high_pct) >= 0 ? '+' : ''}${Number(sf.ci90_high_pct).toFixed(1)}%`
+          : '-9.0% ~ +22.0%');
+    const penList = r.risk_penalties || [];
+    const empStats = r.empirical_stats || {};
+    const wrVal = r.empirical_cond_win_rate_pct ?? ex.empirical_cond_win_rate_pct ?? sf.empirical_cond_win_rate_pct ?? sf.win_rate_pct ?? empStats.win_rate_pct ?? 58;
+    const condEv = r.empirical_cond_ev_pct ?? ex.empirical_cond_ev_pct ?? sf.empirical_cond_ev_pct;
+    const winLine = (isOffRow && condEv !== null && condEv !== undefined)
+      ? `<div class="cell-sub tnum">同态后验 ${fmtSigned(condEv)} · 胜率 ${Number(wrVal).toFixed(0)}%</div>`
+      : `<div class="cell-sub tnum">历史胜率 ${Number(wrVal).toFixed(0)}%</div>`;
+
+    const hasFlow = Math.abs(Number(r.net_passive_flow_yi || 0)) >= 0.01 || Number(r.flow_impact_days || 0) >= 0.01;
+    const flowCell = hasFlow
+      ? `${fmtSigned(r.net_passive_flow_yi, '亿')}<div class="cell-sub tnum">冲击 <strong>${Number(r.flow_impact_days || 0).toFixed(2)} 天</strong> · 日均 ${r.adv20_yi || '--'}亿</div><div class="cell-sub">${_esc(ex.cross_index_flow_summary || '')}</div>`
+      : `<div>非调仓事件驱动</div><div class="cell-sub tnum">日均成交 ${r.adv20_yi || '--'} 亿</div>`;
+
+    const riskBadge = renderRiskTierBadge(r.risk_tier_code, r.risk_tier_badge);
+    const ccy = _ccySymbol(r);
+    const limHtml = r.suggested_buy_limit_price ? `<div class="limit-px-note">限价 ≤${ccy}${Number(r.suggested_buy_limit_price).toFixed(2)}</div>` : '';
+    const holdD = sp.holding_days || r.expected_holding_days || '';
+    const extraWarns = [r.dividend_tax_warning, r.deletion_shield_warning, mapHarvestCn(ex.harvest_mode)]
+      .filter(Boolean)
+      .map(w => `<div class="warn-pill-inline">${_esc(w)}</div>`)
+      .join(' ');
+    return `<tr>
+      <td><div class="cell-main">${_esc(r.code)} ${_esc(r.name)}${riskBadge}</div><div class="cell-sub tnum">${ccy}${Number(r.current_price || 0).toFixed(2)}${isHeldMark ? ' · 当前持仓' : ''}</div>${extraWarns}</td>
+      <td><div class="cell-main">${_esc(mapStrategyLabelCn(r.strategy_id))}</div><div class="cell-sub">${_esc(r.index_code)} · ${_esc(mapEventCn(r.event_type))}</div></td>
+      <td class="tnum">
+        <div><span class="score-num">${Number(r.final_score || 0).toFixed(1)}</span> / 100 ${renderScoreDeltaInline(r.score_trend)}</div>
+        <div class="cell-sub">排 #${idx + 1} · 全站统一期望口径</div>
+        ${renderScoreHistoryTrigger(r.score_trend, r.code, r.name, 'index_rebalance')}
+      </td>
+      <td>${actionCell}</td>
+      <td class="tnum">${flowCell}</td>
+      <td class="tnum"><div><strong>${fmtSigned(ev)}</strong></div><div class="cell-sub">区间 ${rngTxt}</div>${winLine}</td>
+      <td class="tnum"><div>${_esc(r.entry_window || '--')}</div>${limHtml}<div class="cell-sub">${holdD ? `预计 ${holdD} 交易日 · ` : ''}退出 ${_esc(sp.target_exit_date || '--')}</div></td>
+      <td>
+        <div>${penList.length ? `<span class="status-cell warn">${_esc(cleanTxt(penList[0].short || '有风险扣分'))}</span>` : '<span class="status-cell ok">排雷通过</span>'}</div>
+        <div style="margin-top:4px;"><button type="button" class="text-action" onclick="openV2RecModal(${idx})">收益拆解</button></div>
+      </td>
+    </tr>`;
+  }).join('');
+}
+
+async function loadV2Recommendations(forceRefresh = false) {
+  const tbody = document.getElementById('v2IdxSignalsBody');
+  if (!tbody) return;
   try {
     const d = await apiJson(`/api/signals/recommendations?selection_mode=active_champion&indices=000300%2C000905&enable_companion=true&llm_top_n=0&top_k=32&force_refresh=${forceRefresh ? 'true' : 'false'}`);
+    _v2RecBundle = d;
     _v2Recs = d.recommendations || [];
-    const isOffConf = Boolean(d.is_official_confirmed);
-    if (thProb) thProb.textContent = isOffConf ? '名单状态' : '纳入概率';
-
-    const cleanTxt = s => String(s || '').replace(/[\u{1F300}-\u{1FAFF}✅⚠️🔴🟡🟢]/gu, '').trim();
-    const heldSet = new Set(
-      ((_v2Orders && _v2Orders.hold_positions) || []).map(x => String(x.code))
-        .concat(((_v2Orders && _v2Orders.sell_orders) || []).map(x => String(x.code)))
-    );
-    tbody.innerHTML = _v2Recs.map((r, idx) => {
-      const isHeldMark = Boolean(r.included_for_active_holding || heldSet.has(String(r.code)));
-      if (idx >= 24 && !isHeldMark) return '';
-      const ex = r.extra || {};
-      const sf = r.scenario_forecast || {};
-      const sp = r.sell_plan || {};
-      const ev = (sf && sf.expected_excess_pct !== undefined) ? sf.expected_excess_pct : r.expected_return_pct;
-      const isOffRow = Boolean(r.is_official_confirmed || ex.is_official_announced || Number(r.inclusion_prob) >= 0.999);
-      const ex2Val = Number(r.recent_2d_excess_pct ?? ex.recent_2d_excess_pct ?? 0);
-      const spikeTag = ex2Val > 5.0 ? `<div class="cell-sub tnum" style="color:var(--warn-ink);">近2日超额 ${fmtSigned(ex2Val)} (防追高)</div>` : '';
-      const probCell = isOffRow
-        ? `<span class="status-cell ok">官方确认</span><div class="cell-sub tnum">近10日 ${fmtSigned(r.recent_10d_excess_pct ?? ex.recent_10d_excess_pct ?? 0)}</div>${spikeTag}`
-        : `<span class="tnum"><strong>${(Number(r.inclusion_prob || 0) * 100).toFixed(1)}%</strong></span><div class="cell-sub tnum">排 #${ex.rank_in_universe ?? '-'}</div>`;
-      const isBuy = String(r.direction || '').includes('BUY');
-      const inc = (sf && sf.included) || {};
-      const rngTxt = (inc.ci90_low_pct !== undefined && inc.ci90_high_pct !== undefined)
-        ? `${Number(inc.ci90_low_pct).toFixed(1)}% ~ ${Number(inc.ci90_high_pct) >= 0 ? '+' : ''}${Number(inc.ci90_high_pct).toFixed(1)}%`
-        : '-9.0% ~ +22.0%';
-      const penList = r.risk_penalties || [];
-      const condEv = r.empirical_cond_ev_pct ?? ex.empirical_cond_ev_pct ?? sf.empirical_cond_ev_pct;
-      const condWr = r.empirical_cond_win_rate_pct ?? ex.empirical_cond_win_rate_pct ?? sf.empirical_cond_win_rate_pct;
-      const condLine = (isOffRow && condEv !== null && condEv !== undefined)
-        ? `<div class="cell-sub">同态后验 ${fmtSigned(condEv)} · 胜率 ${Number(condWr || 50).toFixed(0)}%</div>`
-        : '';
-      const riskBadge = renderRiskTierBadge(r.risk_tier_code, r.risk_tier_badge);
-      const ccy = _ccySymbol(r);
-      const limHtml = r.suggested_buy_limit_price ? `<div class="limit-px-note">限价 ≤${ccy}${Number(r.suggested_buy_limit_price).toFixed(2)}</div>` : '';
-      const extraWarns = [r.dividend_tax_warning, r.deletion_shield_warning, mapHarvestCn(ex.harvest_mode)]
-        .filter(Boolean)
-        .map(w => `<div class="warn-pill-inline">${_esc(w)}</div>`)
-        .join(' ');
-      return `<tr>
-        <td><div class="cell-main">${_esc(r.code)} ${_esc(r.name)}${riskBadge}</div><div class="cell-sub tnum">${ccy}${Number(r.current_price || 0).toFixed(2)}${isHeldMark ? ' · 当前持仓' : ''}</div>${extraWarns}</td>
-        <td><div class="cell-main">${_esc(r.index_code)}</div><div class="cell-sub">${_esc(mapEventCn(r.event_type))}</div></td>
-        <td class="tnum">
-          <div><span class="score-num">${Number(r.final_score || 0).toFixed(1)}</span> / 100 ${renderScoreDeltaInline(r.score_trend)}</div>
-          <div class="cell-sub">排 #${idx + 1} · <span class="status-cell ${isBuy ? 'ok' : 'warn'}">${isBuy ? '建议参与' : _esc(r.direction)}</span></div>
-          ${renderScoreHistoryTrigger(r.score_trend, r.code, r.name, 'index_rebalance')}
-        </td>
-        <td>${probCell}</td>
-        <td class="tnum">${fmtSigned(r.net_passive_flow_yi, '亿')}<div class="cell-sub">${_esc(ex.cross_index_flow_summary || '')}</div></td>
-        <td class="tnum"><strong>${Number(r.flow_impact_days || 0).toFixed(2)} 天</strong><div class="cell-sub">日均 ${r.adv20_yi || '--'}亿</div></td>
-        <td class="tnum"><div><strong>${fmtSigned(ev)}</strong></div><div class="cell-sub">区间 ${rngTxt}</div>${condLine}</td>
-        <td class="tnum"><div>${_esc(r.entry_window || '--')}</div>${limHtml}<div class="cell-sub">退出：${_esc(sp.target_exit_date || '--')}</div></td>
-        <td>
-          <div>${penList.length ? `<span class="status-cell warn">${_esc(cleanTxt(penList[0].short || '有风险扣分'))}</span>` : '<span class="status-cell ok">排雷通过</span>'}</div>
-          <div style="margin-top:4px;"><button type="button" class="text-action" onclick="openV2RecModal(${idx})">收益拆解</button></div>
-        </td>
-      </tr>`;
-    }).join('') || '<tr><td colspan="9">暂无候选标的</td></tr>';
+    renderV2RecStrategyControls();
+    renderV2RecommendationsTable();
+    renderV2ActivePanorama();
   } catch (e) {
-    tbody.innerHTML = `<tr><td colspan="9" style="color:var(--danger-ink);">加载候选评分榜失败: ${_esc(e.message)}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="8" style="color:var(--danger-ink);">加载候选评分榜失败: ${_esc(e.message)}</td></tr>`;
   }
 }
 
@@ -1604,7 +1787,7 @@ function openV2DetailModal(kind, idx) {
 }
 
 function openV2RecModal(idx) {
-  const r = _v2Recs[idx];
+  const r = _v2DisplayedRecs[idx] || _v2Recs[idx];
   if (!r) return;
   const sf = r.scenario_forecast || {};
   const sp = r.sell_plan || {};
@@ -1612,8 +1795,15 @@ function openV2RecModal(idx) {
   renderV2BreakdownModal({
     code: r.code,
     name: r.name,
-    strategy_label: r.index_code + ' ' + (r.event_type || ''),
+    market: r.market,
+    strategy_label: mapStrategyLabelCn(r.strategy_id) + ' · ' + (r.index_code || ''),
     quant_score: r.final_score,
+    risk_tier_code: r.risk_tier_code,
+    risk_tier_badge: r.risk_tier_badge,
+    suggested_buy_limit_price: r.suggested_buy_limit_price,
+    gap_up_score_rule: r.gap_up_score_rule,
+    dividend_tax_warning: r.dividend_tax_warning,
+    deletion_shield_warning: r.deletion_shield_warning,
     expected_return_pct: sf.expected_excess_pct ?? r.expected_return_pct,
     capital_annualized_return_pct: r.capital_annualized_return_pct || 60,
     ev_breakdown: sf.breakdown || r.expected_return_breakdown || [],
@@ -2113,18 +2303,85 @@ function toggleV2CninfoPopover() {
   pop.style.display = pop.style.display === 'block' ? 'none' : 'block';
 }
 
+function renderV2ActivePanorama() {
+  const box = document.getElementById('v2ActivePanoramaBox');
+  if (!box) return;
+  const pan = (_v2RecBundle && _v2RecBundle.active_strategy_panorama) || [];
+  const demoted = (_v2RecBundle && _v2RecBundle.demoted_inactive_strategies) || [];
+  if (!pan.length) {
+    box.innerHTML = '<p class="empty-note">正在汇总全站 10 大已激活策略实时运行状态...</p>';
+    return;
+  }
+  const u3Cands = ((_v2U3Dash && _v2U3Dash.buy_top5) || []).length + ((_v2U3Dash && _v2U3Dash.reserve_top5) || []).length;
+  const ipoCands = ((_v2IpoRadar && _v2IpoRadar.candidates) || []);
+  const ipoBuyCnt = ipoCands.filter(c => String(c.direction || '') === 'BUY').length;
+
+  const rowsHtml = pan.map((p, idx) => {
+    let statusBadge = '';
+    let countTxt = '--';
+    if (p.strategy_id === 'u3_midsmall_multifactor') {
+      const cnt = u3Cands || 10;
+      statusBadge = '<span class="status-cell ok">全天候运行</span>';
+      countTxt = `${cnt} 只精选+递补`;
+    } else if (p.strategy_id === 'ipo_subnew_contrarian') {
+      const tot = ipoCands.length;
+      statusBadge = ipoBuyCnt > 0 ? '<span class="status-cell ok">买点触发</span>' : '<span class="status-cell info">值守雷达中</span>';
+      countTxt = `买点 ${ipoBuyCnt} / 观察 ${tot}`;
+    } else {
+      const tot = Number(p.total_count || 0);
+      const buyC = Number(p.buy_count || 0);
+      statusBadge = tot > 0
+        ? `<span class="status-cell ${buyC > 0 ? 'ok' : 'info'}">${buyC > 0 ? '活跃窗口' : '候选待选'}</span>`
+        : '<span class="status-cell warn">空窗待命</span>';
+      countTxt = `${tot} 只 (建议买 ${buyC})` + (p.top_score ? ` · 最高 ${Number(p.top_score).toFixed(1)}` : '');
+    }
+    const btnLbl = p.filter_mode === 'dedicated_tab' ? '打开专页' : (Number(p.total_count || 0) > 0 ? '查看标的' : '查看窗口说明');
+    return `<tr>
+      <td class="tnum">${idx + 1}</td>
+      <td><div class="cell-main">${_esc(p.title_cn)}</div><div class="cell-sub">${_esc(p.role_cn)}</div></td>
+      <td class="tnum"><strong>${Number(p.scientific_score || 0).toFixed(1)}</strong> / 100</td>
+      <td>${statusBadge}<div class="cell-sub tnum" style="margin-top:3px;">${_esc(countTxt)}</div></td>
+      <td class="cell-sub" style="color:var(--ink-primary);max-width:46ch;">${_esc(p.window_note_cn || '')}</td>
+      <td><button type="button" class="text-action" onclick="jumpToV2StrategyView('${_esc(p.strategy_id)}','${_esc(p.target_tab)}')">${btnLbl}</button></td>
+    </tr>`;
+  }).join('');
+
+  const demotedHtml = demoted.length ? `<details class="clean-details" style="margin-top:14px;">
+    <summary>展开查看：为何另 ${demoted.length} 个弱显著性研究策略被自动冻结（仅观察不交易）</summary>
+    <div class="details-body">
+      ${demoted.map(d => `<div style="padding:6px 0;border-bottom:1px solid var(--border);font-size:13px;">
+        <strong>${_esc(d.title_cn)}</strong>（科学评分 ${Number(d.scientific_score || 0).toFixed(1)}）：${_esc(d.reason_cn)}
+      </div>`).join('')}
+    </div>
+  </details>` : '';
+
+  box.innerHTML = `<div class="table-scroll"><table>
+    <thead>
+      <tr><th>#</th><th>已激活策略与主账户分工</th><th>科学评分</th><th>当前状态与候选数</th><th>窗口解释与未露出原因</th><th>直达入口</th></tr>
+    </thead>
+    <tbody>${rowsHtml}</tbody>
+  </table></div>${demotedHtml}`;
+}
+
 async function loadV2OpsTab(forceRefresh = false) {
   const strip = document.getElementById('v2DataFreshStrip');
   const tblBody = document.getElementById('v2DataTablesBody');
   const campBox = document.getElementById('v2CampaignBox');
   const resBox = document.getElementById('v2O6ResearchBox');
   try {
+    const recPromise = _v2RecBundle
+      ? Promise.resolve(_v2RecBundle)
+      : apiJson('/api/signals/recommendations?selection_mode=active_champion&indices=000300%2C000905&enable_companion=true&llm_top_n=0&top_k=32&force_refresh=false')
+          .then(d => { _v2RecBundle = d; _v2Recs = d.recommendations || []; return d; })
+          .catch(() => null);
     const [fresh, camp, rv2] = await Promise.all([
       apiJson('/api/data/freshness').catch(e => ({ error: e.message })),
       apiJson('/api/explorer/campaigns').catch(e => ({ error: e.message })),
       apiJson('/api/u3-multifactor/research-v2').catch(e => ({ error: e.message })),
+      recPromise,
     ]);
     _v2TabFetchedAt['tab-ops'] = Date.now();
+    renderV2ActivePanorama();
 
     if (strip && !fresh.error) {
       const lm = fresh.long_term_main_warehouse || {};

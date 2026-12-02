@@ -1245,9 +1245,12 @@ class MultiStrategyComposer:
         except Exception:
             pass
         playbook = self._build_daily_action_playbook(merged_rows, now_utc=now_utc)
+        active_panorama, demoted_strats = self._build_active_strategy_panorama(merged_rows, scorecard, t_ctx)
         return {
             "weights_info": w_bundle,
             "strategy_scorecard": list(scorecard.values()),
+            "active_strategy_panorama": active_panorama,
+            "demoted_inactive_strategies": demoted_strats,
             "pv_ml_champion": pv_ml_champ_meta,
             "trading_context": t_ctx,
             "daily_action_playbook": playbook,
@@ -1256,6 +1259,215 @@ class MultiStrategyComposer:
             "total_candidates": len(merged_rows),
             "recommendations": out_rows,
         }
+
+    def _build_active_strategy_panorama(
+        self,
+        merged_rows: List[Dict[str, Any]],
+        scorecard: Dict[str, Dict[str, Any]],
+        t_ctx: Dict[str, Any],
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Builds user-facing 10-strategy live status panorama & untruncated per-strategy top rows."""
+        action_iso = str((t_ctx or {}).get("target_action_date") or "")[:10]
+        try:
+            action_month = int(action_iso[5:7]) if len(action_iso) >= 7 else datetime.now(SHANGHAI_TZ).month
+        except Exception:
+            action_month = datetime.now(SHANGHAI_TZ).month
+
+        rank_by_code = {str(r.get("code") or ""): i for i, r in enumerate(merged_rows, 1)}
+        active_specs = [
+            {
+                "strategy_id": "csi_index_rebalance",
+                "title_cn": "沪深300 / 中证500 半年度调仓",
+                "short_pill": "沪深300/500",
+                "role_cn": "6/12月黄金窗头号主仓",
+                "target_tab": "tab-index-rebal",
+                "filter_mode": "composer",
+                "silent_note": f"当前 {action_month} 月不在沪深300/500半年度调仓潜伏或生效窗口（固定在每年5~6月、11~12月开启），自动休眠空仓。",
+            },
+            {
+                "strategy_id": "csi1000_rebalance_flow",
+                "title_cn": "中证1000 纯新进调仓",
+                "short_pill": "中证1000新进",
+                "role_cn": "6/12月高弹性调仓主仓",
+                "target_tab": "tab-index-rebal",
+                "filter_mode": "composer",
+                "silent_note": f"当前 {action_month} 月暂无符合门槛的中证1000纯新进候选（已严格剔除中证500降级股与高开>6%追涨标的）。",
+            },
+            {
+                "strategy_id": "index_weight_adjust",
+                "title_cn": "沪深300/500 分散解禁靠档上调",
+                "short_pill": "分散解禁靠档",
+                "role_cn": "生效前 E-5~E-3 择优加配",
+                "target_tab": "tab-index-rebal",
+                "filter_mode": "composer",
+                "silent_note": "待官方分散股东解禁靠档窗口（主要集中在季调/半年调生效前 E-5~E-3）触发后自动生成信号。",
+            },
+            {
+                "strategy_id": "star50_chinext_rebal",
+                "title_cn": "科创50 季度 / 创业板指半年调仓",
+                "short_pill": "科创50/创业板指",
+                "role_cn": "双创指数调样专项",
+                "target_tab": "tab-index-rebal",
+                "filter_mode": "composer",
+                "silent_note": "科创50在3/6/9/12月季度调样、创业板指在6/12月半年度调样公告后自动推送入选买点。",
+            },
+            {
+                "strategy_id": "hstech_weight_cap",
+                "title_cn": "港股通恒生科技季检与 8% 调权",
+                "short_pill": "港股通季检",
+                "role_cn": "3/6/9/12月跨市场择优",
+                "target_tab": "tab-index-rebal",
+                "filter_mode": "composer",
+                "silent_note": "仅在3/6/9/12月恒科季检窗口按公告后权重变化触发；详情可见下方「港股通指数调整雷达」。",
+            },
+            {
+                "strategy_id": "u3_midsmall_multifactor",
+                "title_cn": "全天候中小盘多因子 O6",
+                "short_pill": "全天候 O6",
+                "role_cn": "非大调仓期常驻复利主力",
+                "target_tab": "tab-u3-o6",
+                "filter_mode": "dedicated_tab",
+                "silent_note": "独立全天候主力模块：每日 18:30 滚动更新 35 只高分候选与 Top-5 换仓体检，详见「全天候中小盘 O6」专页。",
+            },
+            {
+                "strategy_id": "ipo_subnew_contrarian",
+                "title_cn": "注册制新股次新·散户退潮错杀反转",
+                "short_pill": "新股次新反转",
+                "role_cn": "O6盲区正交卫星 (默认开启)",
+                "target_tab": "tab-ipo-subnew",
+                "filter_mode": "dedicated_tab",
+                "silent_note": "已默认开启主页联动（单股 ≤20%、零跨策略共振加分）：实时扫描 6 个月机构配售解禁 F+0 与破发缩量买点，详见「新股次新反转」专页。",
+            },
+            {
+                "strategy_id": "calendar_style_rotation",
+                "title_cn": "法定披露日历·宽基 ETF 轮动",
+                "short_pill": "日历宽基ETF",
+                "role_cn": "1/2/4/12月宽基宏观底仓",
+                "target_tab": "tab-index-rebal",
+                "filter_mode": "composer",
+                "silent_note": "仅在 1/4/12 月配置沪深300ETF(510300)、2 月配置中证1000ETF(512100)，其余月份主动空仓让位。",
+            },
+            {
+                "strategy_id": "dividend_fcf_quality",
+                "title_cn": "沪深300+500 红利自由现金流低波",
+                "short_pill": "红利现金流",
+                "role_cn": "长周期防御底仓与质量辅助",
+                "target_tab": "tab-index-rebal",
+                "filter_mode": "composer",
+                "silent_note": "常年以低波高分红自由现金流池对长周期大盘做防御筛选，并与核心仓做质量校验。",
+            },
+            {
+                "strategy_id": "pead_earnings_drift",
+                "title_cn": "财报超预期跳空漂移 (PEAD)",
+                "short_pill": "财报超预期",
+                "role_cn": "1/4/8/10月财报季共振辅助",
+                "target_tab": "tab-index-rebal",
+                "filter_mode": "composer",
+                "silent_note": (
+                    "当前处于 12 月财报空窗期（三季报已于 10 月底收官），将在 1 月年报预告及 4/8/10 月季报披露期自动唤醒。"
+                    if action_month in (3, 5, 6, 9, 11, 12)
+                    else "当前财报季暂无同时满足净利同比≥40%、营收≥15%且公告跳空+1.5%~+8.5%的标的。"
+                ),
+            },
+        ]
+
+        panorama: List[Dict[str, Any]] = []
+        for spec in active_specs:
+            sid = spec["strategy_id"]
+            sc_meta = scorecard.get(sid) or {}
+            sci = round(float(sc_meta.get("scientific_score", 0.0)), 1)
+            if spec["filter_mode"] == "dedicated_tab":
+                panorama.append(
+                    {
+                        "strategy_id": sid,
+                        "title_cn": spec["title_cn"],
+                        "short_pill": spec["short_pill"],
+                        "role_cn": spec["role_cn"],
+                        "target_tab": spec["target_tab"],
+                        "filter_mode": spec["filter_mode"],
+                        "scientific_score": sci,
+                        "status": str(sc_meta.get("status") or "VALIDATED"),
+                        "total_count": None,
+                        "buy_count": None,
+                        "top_score": None,
+                        "min_overall_rank": None,
+                        "window_note_cn": spec["silent_note"],
+                        "top_rows": [],
+                    }
+                )
+                continue
+
+            matched = [
+                r
+                for r in merged_rows
+                if str(r.get("strategy_id") or "") == sid
+                or sid in (r.get("contributing_strategies") or [])
+            ]
+            matched.sort(
+                key=lambda r: (
+                    1 if str(r.get("strategy_id") or "") == sid else 0,
+                    float(r.get("final_score", 0.0)),
+                    float(r.get("expected_return_pct", 0.0)),
+                ),
+                reverse=True,
+            )
+            buy_cnt = sum(1 for r in matched if "BUY" in str(r.get("direction", "")))
+            top_sc = round(float(matched[0].get("final_score", 0.0)), 2) if matched else None
+            ranks = [rank_by_code.get(str(r.get("code") or ""), 9999) for r in matched]
+            best_rank = min(ranks) if ranks else None
+
+            if matched:
+                if best_rank is not None and best_rank > 24:
+                    note_cn = (
+                        f"今日已有 {len(matched)} 只候选（建议买入 {buy_cnt} 只，最高 {top_sc:.1f} 分），"
+                        f"在综合总榜起排 #{best_rank} 位，之前因前 24 名被更高分调仓股占满而未露出；点击筛选即可完整查看。"
+                    )
+                else:
+                    note_cn = (
+                        f"今日处于活跃窗口：生成 {len(matched)} 只候选（建议买入 {buy_cnt} 只，最高 {top_sc:.1f} 分，"
+                        f"综合榜起排 #{best_rank or '-'} 位）。"
+                    )
+            else:
+                note_cn = spec["silent_note"]
+
+            panorama.append(
+                {
+                    "strategy_id": sid,
+                    "title_cn": spec["title_cn"],
+                    "short_pill": spec["short_pill"],
+                    "role_cn": spec["role_cn"],
+                    "target_tab": spec["target_tab"],
+                    "filter_mode": spec["filter_mode"],
+                    "scientific_score": sci,
+                    "status": str(sc_meta.get("status") or "VALIDATED"),
+                    "total_count": len(matched),
+                    "buy_count": buy_cnt,
+                    "top_score": top_sc,
+                    "min_overall_rank": best_rank,
+                    "window_note_cn": note_cn,
+                    "top_rows": [dict(r) for r in matched[:12]],
+                }
+            )
+
+        demoted_specs = [
+            ("chip_concentration", "股东户数骤降·筹码集中事件"),
+            ("cross_sectional_momentum", "低换手低波·稳健趋势多因子"),
+            ("share_buyback_event", "上市公司主动回购与注销事件"),
+            ("pv_rebalance_ml", "调仓量价微观结构 ML 滚动叠加"),
+        ]
+        demoted_list: List[Dict[str, Any]] = []
+        for sid, title_cn in demoted_specs:
+            sc_meta = scorecard.get(sid) or {}
+            demoted_list.append(
+                {
+                    "strategy_id": sid,
+                    "title_cn": title_cn,
+                    "scientific_score": round(float(sc_meta.get("scientific_score", 0.0)), 1),
+                    "status": str(sc_meta.get("status") or "WEAK_DEMOTED"),
+                    "reason_cn": "样本外显著性不足或未通过多重检验/全样本回测门槛，系统已自动冻结为「仅观察(WATCH)」，绝不生成实盘买入指令。",
+                }
+            )
+        return panorama, demoted_list
 
     def _build_daily_action_playbook(
         self,
@@ -1547,9 +1759,14 @@ class MultiStrategyComposer:
         )
         # Always attach latest lightweight strategy scorecard + LIVE trading_context & daily playbook
         # so the action card flips IMMEDIATELY at 15:00 BJ close or on holidays without cache staleness!
-        payload["strategy_scorecard"] = list(self.get_strategy_scorecard().values())
+        scorecard_dict = self.get_strategy_scorecard()
+        payload["strategy_scorecard"] = list(scorecard_dict.values())
         payload["trading_context"] = live_t_ctx
         payload["daily_action_playbook"] = self._build_daily_action_playbook(all_cached_recs, now_utc=now_utc)
+        if not payload.get("active_strategy_panorama"):
+            pan, dem = self._build_active_strategy_panorama(all_cached_recs, scorecard_dict, live_t_ctx)
+            payload["active_strategy_panorama"] = pan
+            payload["demoted_inactive_strategies"] = dem
         gen_iso = str(cached.get("generated_at", ""))
         gen_bj = ""
         if gen_iso:

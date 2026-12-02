@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>CarbonQuant | 量化决策工作台</title>
-  <link rel="stylesheet" href="/static/v2.css?v=20261201v2" />
+  <link rel="stylesheet" href="/static/v2.css?v=20261202v3" />
 </head>
 <body>
   <header class="masthead" id="v2Masthead">
@@ -14,7 +14,7 @@
         <button type="button" class="nav-link active" data-tab="tab-home">今日最优操作</button>
         <button type="button" class="nav-link" data-tab="tab-index-rebal">指数调整策略</button>
         <button type="button" class="nav-link" data-tab="tab-u3-o6">全天候中小盘 O6</button>
-        <button type="button" class="nav-link" data-tab="tab-ipo-subnew">可选·新股次新</button>
+        <button type="button" class="nav-link" data-tab="tab-ipo-subnew">新股次新反转</button>
         <button type="button" class="nav-link" data-tab="tab-ops">数据与寻优体检</button>
       </nav>
       <div class="masthead-actions">
@@ -48,7 +48,7 @@
           </div>
           <div class="inline-controls">
             <label class="clean-check" title="仅当出现评分超越主策略门槛的6个月网下机构解禁出清或破发缩量错杀买点时叠加展示，不改动主策略持仓">
-              <input type="checkbox" id="v2ChkIncludeOptIpo" onchange="toggleV2OptionalIpo(this.checked)" /> 纳入可选新股策略
+              <input type="checkbox" id="v2ChkIncludeOptIpo" checked onchange="toggleV2OptionalIpo(this.checked)" /> 联动新股次新卫星
             </label>
             <button type="button" class="text-action" id="v2BtnFreshTop4Inline" style="display:none;" onclick="openV2FreshTop4Modal()">空仓起步 Top-4 方案</button>
           </div>
@@ -224,30 +224,34 @@
         <div class="sec-head">
           <div>
             <h2 class="sec-h2">候选标的综合评分榜</h2>
-            <p class="sec-sub" id="v2IdxRecSub">按全站统一期望口径排序；点击评分历史可查看因子得分与股价同步变化。</p>
+            <p class="sec-sub" id="v2IdxRecSub">按全站统一期望口径排序；因半年度大调仓期前 24 名常被沪深300/500新进股占满，可通过下方筛选器查看其余已激活策略候选。</p>
           </div>
           <div class="inline-controls">
+            <select id="v2SelRecStrategy" class="clean-select" aria-label="按已激活策略筛选候选标的" onchange="setV2RecStrategyFilter(this.value)">
+              <option value="ALL">全部综合前 24 名</option>
+            </select>
             <button type="button" class="btn-ghost" onclick="loadV2Recommendations(true)">重算评分榜</button>
           </div>
         </div>
+        <div id="v2RecStrategyPills" class="strategy-pill-bar"></div>
+        <div id="v2RecFilterBanner"></div>
         <div class="paper-sheet">
           <div class="table-scroll">
             <table>
               <thead>
                 <tr>
                   <th>股票与现价</th>
-                  <th>指数与事件</th>
-                  <th>综合评分</th>
-                  <th id="v2ThIdxProb">名单状态</th>
-                  <th>净被动买盘</th>
-                  <th>冲击天数</th>
-                  <th>剩余期望超额</th>
-                  <th>买卖窗口与退出日</th>
-                  <th>风控与详情</th>
+                  <th>所属策略与事件</th>
+                  <th>全站统一评分</th>
+                  <th id="v2ThIdxProb">操作建议与仓位 (200万)</th>
+                  <th>净被动买盘 / 规模</th>
+                  <th>单期预期与大概率区间</th>
+                  <th>买卖窗口与最高限价</th>
+                  <th>风控核验与拆解</th>
                 </tr>
               </thead>
               <tbody id="v2IdxSignalsBody">
-                <tr><td colspan="9">正在加载候选评分榜...</td></tr>
+                <tr><td colspan="8">正在加载候选评分榜...</td></tr>
               </tbody>
             </table>
           </div>
@@ -505,15 +509,15 @@
       </section>
     </section>
 
-    <!-- TAB 4: OPTIONAL IPO & SUB-NEW CONTRARIAN SATELLITE -->
+    <!-- TAB 4: IPO & SUB-NEW CONTRARIAN SATELLITE -->
     <section id="tab-ipo-subnew" class="tab-pane">
       <div class="verdict-header">
         <div class="verdict-main">
-          <h1 class="verdict-h1">注册制新股与次新股·散户退潮错杀策略（可选）</h1>
+          <h1 class="verdict-h1">注册制新股与次新股·散户退潮错杀策略</h1>
           <p class="verdict-sub" id="v2IpoHeroSub">不追首周及 0–10 日分时炒作、不跟龙虎榜；仅捕捉「6个月网下机构配售解禁 F+0 早盘（或 F+1 未抢跑）」与「O6 盲区破发缩量洗盘」，+18% 次日止盈，零跨策略重叠加分。</p>
         </div>
         <div class="verdict-links">
-          <button type="button" class="btn-ghost" id="v2BtnToggleHomeIpo" onclick="toggleV2OptionalIpo()">联动纳入主页推荐：已关闭</button>
+          <button type="button" class="btn-ghost" id="v2BtnToggleHomeIpo" onclick="toggleV2OptionalIpo()">联动纳入主页推荐：已开启</button>
           <button type="button" class="text-action" onclick="loadV2IpoRadar(true)">刷新新股雷达</button>
           <button type="button" class="text-action" onclick="switchV2Tab('tab-home')">返回今日主页</button>
         </div>
@@ -627,6 +631,18 @@
         </div>
       </section>
 
+      <section class="editorial-sec" id="v2ActivePanoramaSec">
+        <div class="sec-head">
+          <div>
+            <h2 class="sec-h2">全站 10 大已激活策略实时运行全景与窗口状态</h2>
+            <p class="sec-sub">说明每个已激活策略的分工、当前窗口候选数与页面入口；若某策略处于非调仓/非财报季空窗期会主动空仓等待，另 4 个弱显著性策略已自动冻结为仅观察。</p>
+          </div>
+        </div>
+        <div class="paper-sheet" id="v2ActivePanoramaBox">
+          <p class="empty-note">正在汇总全站 10 大已激活策略运行状态...</p>
+        </div>
+      </section>
+
       <section class="editorial-sec">
         <div class="sec-head">
           <div>
@@ -720,6 +736,6 @@
     </div>
   </div>
 
-  <script src="/static/v2.js?v=20261202v2"></script>
+  <script src="/static/v2.js?v=20261202v3"></script>
 </body>
 </html>

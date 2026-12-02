@@ -249,7 +249,7 @@ def create_app() -> FastAPI:
                 {"id": "chip_concentration", "name": "股东户数骤降·筹码集中事件策略", "status": "WEAK_DEMOTED"},
                 {"id": "cross_sectional_momentum", "name": "低换手低波·稳健趋势多因子策略 (CSI800)", "status": "WEAK_DEMOTED"},
                 {"id": "share_buyback_event", "name": "上市公司主动回购与注销事件策略 (共振辅助)", "status": "UNVERIFIED_SATELLITE"},
-                {"id": "ipo_subnew_contrarian", "name": "注册制新股次新·散户退潮错杀反转策略 (可选卫星)", "status": "VALIDATED_OPTIONAL_SATELLITE"},
+                {"id": "ipo_subnew_contrarian", "name": "注册制新股次新·散户退潮错杀反转策略 (O6盲区卫星·默认开启)", "status": "VALIDATED_OPTIONAL_SATELLITE"},
                 {"id": "llm_semantic_catalyst", "name": "LLM公告舆情语义催化与排雷策略", "status": "ACTIVE_ON_DEMAND"},
             ],
         }
@@ -509,7 +509,7 @@ def create_app() -> FastAPI:
     @application.get("/api/portfolio/orders")
     def api_portfolio_orders(
         force_refresh: bool = Query(default=False),
-        include_optional_ipo: bool = Query(default=False),
+        include_optional_ipo: bool = Query(default=True),
     ) -> Dict[str, Any]:
         sheet = build_portfolio_orders_snapshot(snap_cache, force_refresh=force_refresh)
         if not include_optional_ipo:

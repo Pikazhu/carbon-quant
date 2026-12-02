@@ -1044,6 +1044,60 @@ label.clean-check {
   transition: width 220ms var(--ease-out);
 }
 
+/* Strategy Filter Pill Bar (Tab 2) */
+.strategy-pill-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.strat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--ink-secondary);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out);
+}
+
+.strat-pill:hover {
+  background: var(--bg-tint);
+  color: var(--ink-primary);
+}
+
+.strat-pill.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #FFFFFF;
+  font-weight: 600;
+}
+
+.strat-pill.muted {
+  color: var(--ink-muted);
+  border-style: dashed;
+}
+
+.strat-pill.link-pill {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: rgba(14, 77, 128, 0.25);
+}
+
+.strat-pill-count {
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  opacity: 0.85;
+}
+
 @media (max-width: 768px) {
   .stage-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
