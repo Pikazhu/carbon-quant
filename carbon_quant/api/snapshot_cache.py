@@ -920,7 +920,7 @@ def build_ipo_subnew_radar_snapshot(
     t_ctx = hub.resolve_action_trading_context()
     action_iso = str(t_ctx["target_action_date"])
     sess_b = session_bucket(t_ctx)
-    tag = f"v1|{action_iso}|{sess_b}"
+    tag = f"v2|{action_iso}|{sess_b}"
     max_age = 180.0 if sess_b == "LIVE" else 1800.0
 
     def _build() -> Dict[str, Any]:
@@ -937,5 +937,5 @@ def build_ipo_subnew_radar_snapshot(
         max_age_sec=max_age,
         force_refresh=force_refresh,
         allow_stale_revalidate=allow_swr,
-        schema_prefix="v1|",
+        schema_prefix="v2|",
     )

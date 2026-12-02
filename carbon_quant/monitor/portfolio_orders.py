@@ -47,7 +47,7 @@ STRATEGY_EMPIRICAL_DEFAULTS: Dict[str, Tuple[float, float, float, str, float]] =
     "calendar_style_rotation": (1.35, 20.0, 83.0, "-3.5% ~ +6.5% (80%区间)", 76.7),
     "hstech_weight_cap": (2.16, 8.0, 68.5, "-5.5% ~ +12.5% (80%区间)", 66.7),
     "u3_midsmall_multifactor": (1.02, 10.0, 91.2, "-7.0% ~ +9.5% (80%区间)", 57.5),
-    "ipo_subnew_contrarian": (2.05, 15.0, 72.4, "-8.5% ~ +14.8% (80%区间)", 63.6),
+    "ipo_subnew_contrarian": (2.15, 15.0, 73.2, "-8.9% ~ +16.5% (80%区间)", 66.7),
 }
 
 STRATEGY_ANNUAL_EXPECTATIONS: Dict[str, Dict[str, str]] = {

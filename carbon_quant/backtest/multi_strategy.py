@@ -1386,6 +1386,7 @@ class MultiStrategyBacktester:
         from scripts.research_ipo_subnew_empirical import (
             _eval_combined_portfolio,
             _load_registration_ipo_universe,
+            _load_traded_rebal_windows,
         )
 
         var_dir = self.hub.legacy_var_dir
@@ -1398,6 +1399,7 @@ class MultiStrategyBacktester:
         lk_sub["fd"] = pd.to_datetime(lk_sub["FREE_DATE"], errors="coerce").dt.strftime("%Y-%m-%d")
         lk_inst = lk_sub[lk_sub["FREE_SHARES_TYPE"].astype(str).str.contains("首发机构配售", na=False)].drop_duplicates(["code", "fd"])
         lk_all_map = lk_sub.groupby("code")["fd"].apply(list).to_dict()
+        rev_map = _load_traded_rebal_windows(var_dir, tcal)
 
         prof = pd.read_parquet(var_dir / "profit.parquet")
         prof["nd"] = pd.to_datetime(prof["notice_date"].fillna(prof["update_date"]), errors="coerce").dt.strftime("%Y-%m-%d")
@@ -1405,6 +1407,7 @@ class MultiStrategyBacktester:
         prof = prof.dropna(subset=["code", "nd", "np_val"]).sort_values("nd")
         prof_map = {str(c): (g["nd"].tolist(), g["np_val"].values) for c, g in prof.groupby("code")}
 
+        tp_raw = cfg.get("take_profit_pct", 0.18)
         uni, _ = _eval_combined_portfolio(
             stk_data,
             tcal,
@@ -1421,6 +1424,11 @@ class MultiStrategyBacktester:
             wash_ex5_max=float(cfg.get("wash_ex5_max", -0.10)),
             wash_turn_max=float(cfg.get("wash_turn_max", 5.5)),
             hold_days=int(cfg.get("hold_days", 15)),
+            lk_entry_mode=str(cfg.get("lk_entry_mode", "F0_open")),
+            take_profit_pct=float(tp_raw) if tp_raw else None,
+            orthogonalize_u3=bool(cfg.get("orthogonalize_u3", True)),
+            orthogonalize_rebal=bool(cfg.get("orthogonalize_rebal", True)),
+            rev_map=rev_map,
         )
         return {
             "strategy_id": "ipo_subnew_contrarian",

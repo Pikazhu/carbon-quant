@@ -1904,23 +1904,24 @@ function renderV2IpoRadar(d) {
   const eBody = document.getElementById('v2IpoEmpBody');
   const hc = d.hurdle_comparison || {};
   const meta = d.strategy_meta || {};
+  const diag = d.diagnostics || {};
 
   if (mStrip) {
     mStrip.innerHTML = `
       <div class="metric-cell">
-        <div class="metric-label">8年单期实证超额 (扣28bp)</div>
-        <div class="metric-value up-num">+${Number(meta.excess_per_period_pct || 2.39).toFixed(2)}% / 15日</div>
-        <div class="metric-detail">独立样本 ${meta.sample_size || 445} 笔 · 胜率 ${Number(meta.win_rate_pct || 63.6).toFixed(1)}%</div>
+        <div class="metric-label">正交实证单期超额 (扣28bp)</div>
+        <div class="metric-value up-num">+${Number(meta.excess_per_period_pct || 2.96).toFixed(2)}% / 15日</div>
+        <div class="metric-detail">纯盲区样本 ${meta.sample_size || 347} 笔 · 胜率 ${Number(meta.win_rate_pct || 66.7).toFixed(1)}% · +18%止盈</div>
       </div>
       <div class="metric-cell">
         <div class="metric-label">统计显著性与多重检验</div>
-        <div class="metric-value">t = +${Number(meta.t_stat || 3.14).toFixed(2)}</div>
-        <div class="metric-detail">DSR 存活概率 ${(Number(meta.dsr_prob || 0.9867) * 100).toFixed(1)}% · 科学评分 ${Number(meta.scientific_score || 72.39).toFixed(1)}</div>
+        <div class="metric-value">t = +${Number(meta.t_stat || 3.42).toFixed(2)}</div>
+        <div class="metric-detail">DSR 存活概率 ${(Number(meta.dsr_prob || 0.9896) * 100).toFixed(1)}% · 科学评分 ${Number(meta.scientific_score || 73.19).toFixed(1)}</div>
       </div>
       <div class="metric-cell">
-        <div class="metric-label">跨周期年度胜率</div>
+        <div class="metric-label">跨周期年度胜率与隔绝</div>
         <div class="metric-value up-num">7 / 7 年全正</div>
-        <div class="metric-detail">2020–2026 连续7年跑赢中证1000</div>
+        <div class="metric-detail">2020–2026全胜 · 零共振加分 (O6/指数重叠=0)</div>
       </div>
       <div class="metric-cell">
         <div class="metric-label">当前上位策略门槛</div>
@@ -1930,7 +1931,9 @@ function renderV2IpoRadar(d) {
     `;
   }
   if (hNote) {
-    hNote.textContent = `${hc.rule_note || ''}（目标日 ${d.as_of_date || '--'} · 更新 ${d.generated_at_bj || '--'}）`;
+    const u3Ex = Number(diag.orthogonal_excluded_u3_count || 0);
+    const idxEx = Number(diag.orthogonal_excluded_index_count || 0);
+    hNote.textContent = `${hc.rule_note || ''}本期已硬性剥离 O6 覆盖 ${u3Ex} 只、指数调仓 ${idxEx} 只（多策略共振加分强制 0 分）· 目标日 ${d.as_of_date || '--'} · 更新 ${d.generated_at_bj || '--'}`;
   }
 
   const cands = d.candidates || [];
@@ -1996,8 +1999,57 @@ function renderV2IpoRadar(d) {
   const emp = d.empirical_report || {};
   const hyps = emp.hypotheses_comparison || [];
   const yrs = emp.yearly_breakdown || [];
+  const tCurve = emp.lockup_timing_curve || [];
+  const mlAudit = emp.day1_to_10_ml_audit || {};
+  const ovAudit = emp.cross_strategy_overlap_audit || {};
   if (eBody) {
-    const hypHtml = hyps.length ? `<div class="table-scroll" style="margin-bottom:16px;"><table>
+    const mlModels = mlAudit.models || [];
+    const mlHtml = mlModels.length ? `<h3 class="block-h3" style="margin-bottom:8px;">1. 上市 1–10 日量价 / 15分钟分时曲线 / 规模 / 质地 ML 样本外审计（结论：仅排雷不做多）</h3>
+      <div class="cell-sub" style="margin-bottom:8px;">${_esc(mlAudit.conclusion || '')}</div>
+      <div class="table-scroll" style="margin-bottom:16px;"><table>
+      <thead><tr><th>机器学习研究维度</th><th>样本区间</th><th>OOS Rank-IC</th><th>前10日基准超额</th><th>最优Top5%超额</th><th>t 检验 / 是否可做多</th></tr></thead>
+      <tbody>${mlModels.map(m => `<tr>
+        <td><strong>${_esc(m.study_name)}</strong></td>
+        <td class="cell-sub">${_esc(m.sample_scope)}</td>
+        <td class="tnum">${Number(m.rank_ic || 0) >= 0 ? '+' : ''}${Number(m.rank_ic || 0).toFixed(4)}</td>
+        <td class="tnum down-num">${fmtSigned(m.base_excess_pct)}</td>
+        <td class="tnum">${fmtSigned(m.top_bucket_excess_pct)}</td>
+        <td class="tnum">${Number(m.top_bucket_t_stat || 0).toFixed(2)} · <span class="status-cell warn">${m.tradable ? '可做多' : '不可做多(基准负漂移)'}</span></td>
+      </tr>`).join('')}</tbody>
+    </table></div>` : '';
+
+    const timingHtml = tCurve.length ? `<h3 class="block-h3" style="margin-bottom:8px;">2. 首发 6 个月机构配售解禁 F-5 ~ F+2 全时点验证（持有 15 交易日）</h3>
+      <div class="table-scroll" style="margin-bottom:16px;"><table>
+      <thead><tr><th>买入时点与盘中条件</th><th>实证评级</th><th>样本数</th><th>月度超额</th><th>t 检验</th><th>月度胜率</th><th>2023–26 超额</th></tr></thead>
+      <tbody>${tCurve.map(r => {
+        const isGood = ['OPTIMAL_PRIMARY', 'STRONG_ALT', 'HIGH_ODDS_COND', 'CONDITIONAL_ALT'].includes(r.verdict);
+        const vLbl = r.verdict === 'OPTIMAL_PRIMARY' ? '最优主买点' : (r.verdict === 'HIGH_ODDS_COND' ? '条件高赔率' : (isGood ? '有效买点' : (r.verdict === 'AVOID_CHASE' ? '禁追大涨' : '未现/衰减')));
+        return `<tr>
+          <td><strong>${_esc(r.timing_label)}</strong></td>
+          <td><span class="status-cell ${isGood ? 'ok' : 'warn'}">${vLbl}</span></td>
+          <td class="tnum">${r.n_trades || 0} (${r.months || 0}月)</td>
+          <td class="tnum">${fmtSigned(r.monthly_excess_pct)}</td>
+          <td class="tnum">${Number(r.t_stat || 0) >= 0 ? '+' : ''}${Number(r.t_stat || 0).toFixed(2)}</td>
+          <td class="tnum">${Number(r.monthly_win_rate_pct || 0).toFixed(1)}%</td>
+          <td class="tnum">${fmtSigned(r.recent_23_26_excess_pct)}</td>
+        </tr>`;
+      }).join('')}</tbody>
+    </table></div>` : '';
+
+    const rawOv = ovAudit.raw_unfiltered || {};
+    const u3Ov = ovAudit.u3_overlap_subset || {};
+    const orthOv = ovAudit.orthogonal_champion || {};
+    const ovHtml = orthOv.n_trades ? `<h3 class="block-h3" style="margin-bottom:8px;">3. 跨策略重合审计与正交去噪效果（剥离全天候 O6 + 5大指数调仓）</h3>
+      <div class="exit-strip status-clear" style="margin-top:0;margin-bottom:16px;">
+        <div class="cell-sub" style="color:var(--ink-primary);">
+          • 未正交原始版 (N=${rawOv.n_trades || 416})：月度超额 ${fmtSigned(rawOv.monthly_excess_pct)} (t=${Number(rawOv.t_stat || 2.52).toFixed(2)})；其中 <strong>${u3Ov.n_trades || 74} 笔</strong>落入全天候 O6 池，<strong>${ovAudit.traded_index_overlap_count ?? 3} 笔</strong>落入 5 大指数调仓窗口，已全部硬性剥离。<br/>
+          • <strong>正交去噪优化版（N=${orthOv.n_trades} · 仅 O6 盲区 + F+0 早盘 + 18%次日止盈）</strong>：单期超额提升至 <strong>+${Number(orthOv.monthly_excess_pct || 2.96).toFixed(2)}%</strong>，<strong>t = +${Number(orthOv.t_stat || 3.42).toFixed(2)}</strong>，DSR = <strong>${(Number(orthOv.dsr_prob || 0.9896) * 100).toFixed(1)}%</strong>，月胜率 <strong>${Number(orthOv.win_rate_pct || 66.7).toFixed(1)}%</strong>，2023–26 近四年 <strong>+${Number(orthOv.recent_23_26_excess_pct || 3.72).toFixed(2)}%</strong>。<br/>
+          • ${_esc(ovAudit.composer_isolation_rule || '')}
+        </div>
+      </div>` : '';
+
+    const hypHtml = hyps.length ? `<h3 class="block-h3" style="margin-bottom:8px;">4. 注册制新股 8 大策略方向正反实证对比</h3>
+      <div class="table-scroll" style="margin-bottom:16px;"><table>
       <thead><tr><th>研究假设 / 交易规则</th><th>实证结论</th><th>样本数</th><th>月度聚类超额</th><th>t 检验</th><th>月度胜率</th><th>2023–26 超额</th></tr></thead>
       <tbody>${hyps.map(h => {
         const isOk = h.verdict === 'VALIDATED_POSITIVE';
@@ -2014,7 +2066,8 @@ function renderV2IpoRadar(d) {
       }).join('')}</tbody>
     </table></div>` : '';
 
-    const yrHtml = yrs.length ? `<div class="table-scroll"><table>
+    const yrHtml = yrs.length ? `<h3 class="block-h3" style="margin-bottom:8px;">5. 正交优化版逐年表现（2020–2026 连续 7 年全正）</h3>
+      <div class="table-scroll"><table>
       <thead><tr><th>自然年度</th><th>去重交易笔数</th><th>单笔平均超额 (vs 中证1000)</th><th>绝对净收益 (扣28bp)</th><th>单笔胜率</th></tr></thead>
       <tbody>${yrs.map(y => `<tr>
         <td class="tnum"><strong>${y.year}</strong></td>
@@ -2024,7 +2077,7 @@ function renderV2IpoRadar(d) {
         <td class="tnum">${Number(y.trade_win_rate_pct || 0).toFixed(1)}%</td>
       </tr>`).join('')}</tbody>
     </table></div>` : '';
-    eBody.innerHTML = hypHtml + yrHtml || '<div class="cell-sub">暂无实证研究档案</div>';
+    eBody.innerHTML = mlHtml + timingHtml + ovHtml + hypHtml + yrHtml || '<div class="cell-sub">暂无实证研究档案</div>';
   }
 }
 

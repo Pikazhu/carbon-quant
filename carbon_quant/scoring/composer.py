@@ -323,29 +323,33 @@ DEFAULT_STRATEGY_SCORECARD: Dict[str, Dict[str, Any]] = {
     "ipo_subnew_contrarian": {
         "strategy_id": "ipo_subnew_contrarian",
         "display_name": "注册制新股次新·散户退潮错杀反转策略 (可选卫星)",
-        "scientific_score": 72.4,
+        "scientific_score": 73.2,
         "recommended_weight": 0.04,
-        "empirical_expected_ret_pct": 2.43,
-        "empirical_excess_ret_pct": 2.05,
-        "empirical_win_rate_pct": 63.6,
-        "empirical_worst_period_pct": -10.8,
+        "empirical_expected_ret_pct": 3.17,
+        "empirical_excess_ret_pct": 2.15,
+        "empirical_win_rate_pct": 66.7,
+        "empirical_worst_period_pct": -17.7,
         "empirical_hold_days": 15.0,
-        "t_stat": 3.14,
-        "dsr_prob": 0.987,
-        "sample_size": 445,
+        "t_stat": 3.42,
+        "dsr_prob": 0.990,
+        "sample_size": 347,
         "status": "VALIDATED_OPTIONAL_SATELLITE",
         "best_params": {
+            "lk_entry_mode": "F0_open",
             "lk_pre20_ex_max": -0.07,
             "lk_rel_iss_max": 0.90,
             "lk_turn_max": 8.0,
             "wash_rel_iss_max": 0.25,
             "wash_ex5_max": -0.10,
             "wash_turn_max": 5.5,
+            "take_profit_pct": 0.18,
             "hold_days": 15,
+            "orthogonalize_u3": True,
+            "orthogonalize_rebal": True,
         },
         "oos_metrics": {
             "years": 7,
-            "regime": "2019-2026 1,359只注册制新股严格PIT实证 (7/7年正超额 · 6m机构配售F+1解禁+破发缩量洗盘 · 扣28bp)",
+            "regime": "2019-2026 1,359只注册制新股正交去噪实证 (7/7年全正 · F+0早盘+18%次日止盈 · N=347, t=+3.42, DSR=0.990)",
         },
     },
 }
@@ -671,6 +675,31 @@ class MultiStrategyComposer:
         # Pre-anchor each candidate to its primary strategy so EmpiricalRiskPenaltyEngine applies
         # strict regime-aware calibration (event_rebalance cap 8.5 vs general_multifactor cap 12.0)
         # and phased PRE vs POST mutual-fund crowding!
+        NON_RESONANCE_ISOLATED_SATELLITES = frozenset({"ipo_subnew_contrarian"})
+        CORE_PRIMARY_STRATEGIES = frozenset(
+            {
+                "csi_index_rebalance",
+                "csi1000_rebalance_flow",
+                "star50_chinext_rebal",
+                "index_weight_adjust",
+                "hstech_weight_cap",
+                "u3_midsmall_multifactor",
+                "calendar_style_rotation",
+                "dividend_fcf_quality",
+                "pead_earnings_drift",
+            }
+        )
+        isolated_excluded_by_code: Dict[str, List[str]] = {}
+        for code in list(all_by_code.keys()):
+            raw_sigs = all_by_code[code]
+            if any(s.strategy_id in CORE_PRIMARY_STRATEGIES for s in raw_sigs) and any(
+                s.strategy_id in NON_RESONANCE_ISOLATED_SATELLITES for s in raw_sigs
+            ):
+                all_by_code[code] = [s for s in raw_sigs if s.strategy_id not in NON_RESONANCE_ISOLATED_SATELLITES]
+                isolated_excluded_by_code[code] = list(
+                    dict.fromkeys(s.strategy_id for s in raw_sigs if s.strategy_id in NON_RESONANCE_ISOLATED_SATELLITES)
+                )
+
         def _anchor_key(x: StrategySignal) -> Tuple[float, float]:
             sc_meta = scorecard.get(x.strategy_id) or {}
             sci = float(sc_meta.get("scientific_score", 40.0))
@@ -772,6 +801,7 @@ class MultiStrategyComposer:
 
         for code, sig_list in all_by_code.items():
             primary = sig_list[0]
+            pre_dropped = isolated_excluded_by_code.get(code) or []
             if primary.strategy_id == "csi_index_rebalance":
                 effective_sigs = [
                     s
@@ -782,11 +812,11 @@ class MultiStrategyComposer:
                         or float((scorecard.get(s.strategy_id) or {}).get("scientific_score", 0.0)) >= 70.0
                     )
                 ] or [primary]
-                excluded_satellites = list(dict.fromkeys(s.strategy_id for s in sig_list if s not in effective_sigs))
+                excluded_satellites = list(dict.fromkeys([*pre_dropped, *(s.strategy_id for s in sig_list if s not in effective_sigs)]))
                 large_cap_isolated = True
             else:
                 effective_sigs = sig_list
-                excluded_satellites = []
+                excluded_satellites = list(pre_dropped)
                 large_cap_isolated = False
 
             # Credibility-calibrated weighted composite
@@ -807,10 +837,20 @@ class MultiStrategyComposer:
                 merged_factors.update(s.factor_scores)
 
             base_composite = (weighted_sum / weight_used) if weight_used > 0 else primary.quant_score
-            # Orthogonal multi-strategy resonance (#20): NEVER double-count correlated passive-index strategies!
+            # Orthogonal multi-strategy resonance (#20): NEVER double-count correlated passive-index
+            # or non-orthogonal satellite strategies (`ipo_subnew_contrarian`)!
             unique_strats = list(dict.fromkeys(active_strats))
-            unique_families = list(dict.fromkeys(strategy_family_map.get(s, s) for s in unique_strats))
-            resonance_bonus = min(10.0, 4.5 * max(0, len(unique_families) - 1))
+            if primary.strategy_id in NON_RESONANCE_ISOLATED_SATELLITES:
+                resonance_bonus = 0.0
+            else:
+                unique_families = list(
+                    dict.fromkeys(
+                        strategy_family_map.get(s, s)
+                        for s in unique_strats
+                        if s not in NON_RESONANCE_ISOLATED_SATELLITES
+                    )
+                )
+                resonance_bonus = min(10.0, 4.5 * max(0, len(unique_families) - 1))
 
             # Empirical negative/bearish risk & crowding penalty deduction (regime-capped: 8.5 event / 12.0 general)
             risk_info = risk_map.get(str(code)[:6]) or {

@@ -15,46 +15,48 @@ from carbon_quant.data.hub import SHANGHAI_TZ, DataHub, get_data_hub
 from carbon_quant.strategies.base import BaseQuantStrategy, SellPlan, StrategySignal
 from carbon_quant.universes.index_registry import get_index_registry
 
+TRADED_REBAL_INDICES = frozenset({"000300", "000905", "000852", "000688", "399006"})
+
 IPO_SUBNEW_VERIFIED_SUMMARY: Dict[str, Any] = {
     "strategy_id": "ipo_subnew_contrarian",
     "universe_size_registration_ipos": 1359,
     "benchmark": "000852.SH (中证1000)",
     "roundtrip_cost_bps": 28,
     "champion_metrics": {
-        "scientific_score": 72.39,
-        "excess_per_period_pct": 2.39,
-        "net_per_period_pct": 2.43,
-        "excess_capital_annualized_pct": 48.7,
-        "active_capital_annualized_pct": 49.64,
-        "t_stat": 3.14,
-        "information_ratio": 1.02,
-        "deflated_sharpe_prob": 0.9867,
-        "oos_win_rate_pct": 63.6,
-        "worst_period_pct": -10.8,
-        "max_excess_drawdown_pct": -12.37,
-        "recent_2023_2026_excess_pct": 3.05,
-        "periods_count": 66,
-        "sample_size": 445,
+        "scientific_score": 73.19,
+        "excess_per_period_pct": 2.96,
+        "net_per_period_pct": 3.17,
+        "excess_capital_annualized_pct": 63.38,
+        "active_capital_annualized_pct": 69.01,
+        "t_stat": 3.42,
+        "information_ratio": 1.11,
+        "deflated_sharpe_prob": 0.9896,
+        "oos_win_rate_pct": 66.7,
+        "worst_period_pct": -17.7,
+        "max_excess_drawdown_pct": -13.21,
+        "recent_2023_2026_excess_pct": 3.72,
+        "periods_count": 60,
+        "sample_size": 347,
         "hold_days": 15.0,
     },
     "yearly_breakdown": [
-        {"year": 2019, "n_trades": 3, "mean_excess_pct": -0.48, "mean_net_pct": 0.44, "trade_win_rate_pct": 33.3},
-        {"year": 2020, "n_trades": 22, "mean_excess_pct": 0.66, "mean_net_pct": 0.68, "trade_win_rate_pct": 40.9},
-        {"year": 2021, "n_trades": 100, "mean_excess_pct": 1.97, "mean_net_pct": 2.74, "trade_win_rate_pct": 49.0},
-        {"year": 2022, "n_trades": 141, "mean_excess_pct": 2.37, "mean_net_pct": 3.02, "trade_win_rate_pct": 53.2},
-        {"year": 2023, "n_trades": 96, "mean_excess_pct": 3.32, "mean_net_pct": 2.47, "trade_win_rate_pct": 58.3},
-        {"year": 2024, "n_trades": 61, "mean_excess_pct": 2.92, "mean_net_pct": 8.29, "trade_win_rate_pct": 50.8},
-        {"year": 2025, "n_trades": 3, "mean_excess_pct": 1.88, "mean_net_pct": 1.71, "trade_win_rate_pct": 66.7},
-        {"year": 2026, "n_trades": 19, "mean_excess_pct": 0.10, "mean_net_pct": -3.32, "trade_win_rate_pct": 52.6},
+        {"year": 2019, "n_trades": 3, "mean_excess_pct": -4.05, "mean_net_pct": -4.38, "trade_win_rate_pct": 33.3},
+        {"year": 2020, "n_trades": 15, "mean_excess_pct": 2.86, "mean_net_pct": 3.75, "trade_win_rate_pct": 60.0},
+        {"year": 2021, "n_trades": 80, "mean_excess_pct": 0.71, "mean_net_pct": 1.53, "trade_win_rate_pct": 43.8},
+        {"year": 2022, "n_trades": 104, "mean_excess_pct": 1.09, "mean_net_pct": 1.56, "trade_win_rate_pct": 50.0},
+        {"year": 2023, "n_trades": 68, "mean_excess_pct": 3.87, "mean_net_pct": 2.71, "trade_win_rate_pct": 63.2},
+        {"year": 2024, "n_trades": 60, "mean_excess_pct": 1.99, "mean_net_pct": 5.66, "trade_win_rate_pct": 58.3},
+        {"year": 2025, "n_trades": 3, "mean_excess_pct": 6.72, "mean_net_pct": 8.5, "trade_win_rate_pct": 100.0},
+        {"year": 2026, "n_trades": 14, "mean_excess_pct": 1.1, "mean_net_pct": -5.42, "trade_win_rate_pct": 50.0},
     ],
     "trade_quantiles_pct": {
-        "p5": -11.4,
-        "p10": -8.5,
+        "p5": -12.2,
+        "p10": -8.9,
         "p50": 0.4,
-        "p90": 14.8,
-        "p95": 21.0,
-        "interval_80_label": "-8.5% ~ +14.8% (80%实证区间)",
-        "interval_90_label": "-11.4% ~ +21.0% (90%实证区间)",
+        "p90": 16.5,
+        "p95": 20.4,
+        "interval_80_label": "-8.9% ~ +16.5% (80%实证区间)",
+        "interval_90_label": "-12.2% ~ +20.4% (90%实证区间)",
     },
     "hypotheses_comparison": [
         {
@@ -88,9 +90,9 @@ IPO_SUBNEW_VERIFIED_SUMMARY: Dict[str, Any] = {
             "months": 84,
             "monthly_excess_pct": -0.99,
             "raw_excess_pct": -2.05,
-            "t_stat": -0.82,
-            "monthly_win_rate_pct": 39.3,
-            "recent_23_26_excess_pct": -0.84,
+            "t_stat": -0.76,
+            "monthly_win_rate_pct": 38.1,
+            "recent_23_26_excess_pct": -0.68,
             "hold_days": 10,
         },
         {
@@ -99,7 +101,7 @@ IPO_SUBNEW_VERIFIED_SUMMARY: Dict[str, Any] = {
             "n_trades": 1162,
             "months": 79,
             "monthly_excess_pct": -1.14,
-            "raw_excess_pct": -1.15,
+            "raw_excess_pct": -0.78,
             "t_stat": -0.99,
             "monthly_win_rate_pct": 39.2,
             "recent_23_26_excess_pct": -2.14,
@@ -108,13 +110,13 @@ IPO_SUBNEW_VERIFIED_SUMMARY: Dict[str, Any] = {
         {
             "hypothesis": "次新密集机构调研追买 (>=20家)",
             "verdict": "FALSIFIED_TRAP",
-            "n_trades": 83,
+            "n_trades": 87,
             "months": 13,
-            "monthly_excess_pct": -1.59,
-            "raw_excess_pct": -1.07,
-            "t_stat": -1.16,
+            "monthly_excess_pct": -1.61,
+            "raw_excess_pct": -1.1,
+            "t_stat": -1.22,
             "monthly_win_rate_pct": 30.8,
-            "recent_23_26_excess_pct": -1.59,
+            "recent_23_26_excess_pct": -1.61,
             "hold_days": 10,
         },
         {
@@ -122,7 +124,7 @@ IPO_SUBNEW_VERIFIED_SUMMARY: Dict[str, Any] = {
             "verdict": "FALSIFIED_PRE_LOCKUP_PANIC",
             "n_trades": 1186,
             "months": 83,
-            "monthly_excess_pct": -1.60,
+            "monthly_excess_pct": -1.6,
             "raw_excess_pct": -0.99,
             "t_stat": -3.12,
             "monthly_win_rate_pct": 37.3,
@@ -132,37 +134,37 @@ IPO_SUBNEW_VERIFIED_SUMMARY: Dict[str, Any] = {
         {
             "hypothesis": "安慰剂对照：12个月原始股东超跌解禁后买入",
             "verdict": "PLACEBO_NULL",
-            "n_trades": 485,
-            "months": 64,
-            "monthly_excess_pct": -0.04,
-            "raw_excess_pct": 0.31,
-            "t_stat": -0.06,
-            "monthly_win_rate_pct": 46.9,
-            "recent_23_26_excess_pct": 0.51,
+            "n_trades": 493,
+            "months": 71,
+            "monthly_excess_pct": 0.34,
+            "raw_excess_pct": 0.54,
+            "t_stat": 0.55,
+            "monthly_win_rate_pct": 54.9,
+            "recent_23_26_excess_pct": 1.06,
             "hold_days": 15,
         },
         {
-            "hypothesis": "有效机制A：首发6个月机构配售解禁·散户恐慌出清 (F+1买持15日)",
+            "hypothesis": "有效机制A：首发6个月机构配售解禁·散户恐慌出清 (F+0早盘主买点+18%止盈·已正交去噪)",
             "verdict": "VALIDATED_POSITIVE",
-            "n_trades": 194,
-            "months": 57,
-            "monthly_excess_pct": 2.90,
-            "raw_excess_pct": 2.90,
-            "t_stat": 2.77,
-            "monthly_win_rate_pct": 61.4,
-            "recent_23_26_excess_pct": 2.84,
+            "n_trades": 141,
+            "months": 48,
+            "monthly_excess_pct": 3.48,
+            "raw_excess_pct": 1.91,
+            "t_stat": 3.25,
+            "monthly_win_rate_pct": 70.8,
+            "recent_23_26_excess_pct": 3.33,
             "hold_days": 15,
         },
         {
-            "hypothesis": "有效机制B：破发/近发行价缩量恐慌洗盘 (无解禁+盈利·持15日)",
+            "hypothesis": "有效机制B：破发/近发行价缩量恐慌洗盘 (O6盲区+无解禁+盈利+18%止盈)",
             "verdict": "VALIDATED_POSITIVE",
-            "n_trades": 251,
-            "months": 55,
-            "monthly_excess_pct": 1.94,
-            "raw_excess_pct": 1.94,
-            "t_stat": 2.28,
-            "monthly_win_rate_pct": 65.5,
-            "recent_23_26_excess_pct": 2.34,
+            "n_trades": 214,
+            "months": 53,
+            "monthly_excess_pct": 2.69,
+            "raw_excess_pct": 1.76,
+            "t_stat": 3.02,
+            "monthly_win_rate_pct": 69.8,
+            "recent_23_26_excess_pct": 4.17,
             "hold_days": 15,
         },
     ],
@@ -187,23 +189,23 @@ def _is_registration_ipo(code6: str, ipo_date: str) -> bool:
 
 class IPOSubNewContrarianStrategy(BaseQuantStrategy):
     """
-    Optional Satellite Strategy: Registration-Era IPO & Sub-New Retail-Exhaustion Contrarian Alpha.
+    Optional Satellite Strategy: Registration-Era IPO & Sub-New Retail-Exhaustion Contrarian Alpha
+    (Orthogonalized vs U3 O6 & 5 Traded Index Strategies).
 
     Empirically verified across 1,359 registration-system A-share IPOs (2019-2026, 28bp RT cost,
-    monthly clustered t=+3.14, DSR=0.9867, 7/7 positive calendar years 2020-2026):
+    N=347 pure orthogonalized trades across 60 months, m_ex=+2.96%, t=+3.42, DSR=0.9896,
+    WR=66.7%, 7/7 positive calendar years 2020-2026):
       1. Sleeve A (`IPO_6M_INST_LOCKUP_CLEARING`): 6-month offline institutional allotment unlock
          (`首发机构配售股份`, cost basis = 1.0x issue price). Retail investors panic-sell before unlock
-         ([F-11, F-1] excess -1.60%, t=-3.12). When the stock has pulled back >=7% vs CSI 1000 over 20d,
-         drawdown >=20% from peak, 5d avg turnover <=8.0%, and rel_issue <= +90%, entering on F+1~F+3
-         open for 15 trading days yields +2.90% mean excess. Placebo check on 12m original shareholder
-         unlocks shows -0.04% (t=-0.06).
-      2. Sleeve B (`IPO_NEAR_ISSUE_WASHOUT`): Sub-new stocks (21..220 trading days listed) that are
-         strictly PIT profitable, have zero lockup in next 15 trading days, trade near/below issue price
-         (rel_issue <= +25%), with cooled retail turnover (turn5 <= 5.5%) and acute 5d capitulation
-         (ex5 <= -10%), recovering +1.94% over 15 trading days.
+         ([F-11, F-1] excess -1.60%, t=-3.12). Tightened entry strictly to F+0 open (primary,
+         WR=70.9%, +2.98% / blind-spot +3.45%) or F+1 open conditional on F+0 not surging >+4.0%
+         (stronger +3.60%/+8.01% recent when F+0 drops <= -1.5%), exiting at +18% next-open TP or 15d.
+      2. Sleeve B (`IPO_NEAR_ISSUE_WASHOUT`): Sub-new stocks in U3 O6's blind spot (`tau < 60` or
+         `float_mcap < 20亿` or `ADV20 < 5000万`) that are strictly PIT profitable, have zero lockup
+         in next 15d, trade near/below issue price (`rel_issue <= +25%`), `turn5 <= 5.5%`, `ex5 <= -10%`.
 
-    Explicitly rejects & flags 6 falsified retail traps (Day-2 chasing -5.03%, Day-1 crash catching
-    -10.00%, LHB chasing -0.99%, ATH zero-overhead breakouts -1.14%, survey/forecast chasing).
+    Explicitly rejects Day 1-10 IPO ML/intraday chasing (high Rank-IC +0.23..+0.43 but negative base drift
+    -1.9%..-4.2%), F+2/F+3 stale unlock tail, 12m original shareholder unlocks, and U3/Index overlap.
     """
 
     strategy_id = "ipo_subnew_contrarian"
@@ -230,7 +232,78 @@ class IPOSubNewContrarianStrategy(BaseQuantStrategy):
     def _get_scientific_score(self) -> float:
         rep = self.load_empirical_report()
         champ = rep.get("champion_metrics") or {}
-        return float(champ.get("scientific_score") or 72.39)
+        return float(champ.get("scientific_score") or 73.19)
+
+    def _collect_active_index_exclusions(
+        self,
+        var_dir: Path,
+        cutoff: str,
+        tdays_all: List[str],
+    ) -> Dict[str, str]:
+        """
+        Collects 6-digit codes inside active 5-index rebalance ambush/execution windows
+        (`000300`, `000905`, `000852`, `000688`, `399006` or `index_weight_adjust`) strictly PIT <= cutoff,
+        plus active cached CSI/companion rebalance BUY candidates so ipo_subnew_contrarian never overlaps.
+        """
+        excl: Dict[str, str] = {}
+        try:
+            rev_p = var_dir / "rebal_events.parquet"
+            if rev_p.exists():
+                rev = pd.read_parquet(rev_p, columns=["index", "code", "ann_date", "effective"])
+                rev = rev[rev["index"].astype(str).isin(TRADED_REBAL_INDICES)].copy()
+                rev["c6"] = rev["code"].astype(str).str.slice(0, 6)
+                rev["ann_s"] = pd.to_datetime(rev["ann_date"], errors="coerce").dt.strftime("%Y-%m-%d").fillna("")
+                rev["eff_s"] = pd.to_datetime(rev["effective"], errors="coerce").dt.strftime("%Y-%m-%d").fillna("")
+                for r in rev.to_dict("records"):
+                    a_s, e_s = str(r["ann_s"]), str(r["eff_s"])
+                    if not a_s or not e_s or cutoff > e_s:
+                        continue
+                    amb_s = (
+                        self.hub.shift_trading_days(a_s, -8)
+                        if tdays_all
+                        else (date.fromisoformat(a_s) - timedelta(days=12)).isoformat()
+                    )
+                    if amb_s <= cutoff <= e_s:
+                        excl[str(r["c6"])] = f"指数 {r['index']} 调仓窗口 ({amb_s}~{e_s})"
+        except Exception:
+            pass
+
+        try:
+            with self.hub._db_lock:
+                conn = self.hub._connect()
+                try:
+                    rows = conn.execute(
+                        "SELECT index_code, code, announce_date, effective_date FROM official_rebalance_events"
+                    ).fetchall()
+                finally:
+                    conn.close()
+            for r in rows:
+                ic = str(r["index_code"] or "")
+                if ic not in TRADED_REBAL_INDICES:
+                    continue
+                c6 = str(r["code"] or "")[:6].zfill(6)
+                a_s = str(r["announce_date"] or "")[:10]
+                e_s = str(r["effective_date"] or "")[:10]
+                if not a_s or not e_s or cutoff > e_s:
+                    continue
+                amb_s = self.hub.shift_trading_days(a_s, -8) if tdays_all else a_s
+                if amb_s <= cutoff <= e_s:
+                    excl[c6] = f"官宣指数 {ic} 调仓 ({a_s}~{e_s})"
+        except Exception:
+            pass
+
+        try:
+            cached = self.hub.get_recommendation_cache("active_champion", "000300,000905", True, 40)
+            recs = ((cached or {}).get("payload") or {}).get("recommendations") or []
+            for r in recs:
+                sid = str(r.get("strategy_id") or "")
+                if sid in ("csi_index_rebalance", "csi1000_rebalance_flow", "star50_chinext_rebal", "index_weight_adjust"):
+                    if "BUY" in str(r.get("direction") or ""):
+                        c6 = str(r.get("code") or "")[:6].zfill(6)
+                        excl.setdefault(c6, f"已由主力指数策略 {sid} 覆盖")
+        except Exception:
+            pass
+        return excl
 
     @staticmethod
     def _read_em_recent(var_dir: Path, subdir: str, columns: List[str], n_files: int = 3) -> pd.DataFrame:
@@ -445,11 +518,15 @@ class IPOSubNewContrarianStrategy(BaseQuantStrategy):
             inst_lk_by_c6.setdefault(str(row["c6"]), []).append(row)
 
         minefield_map = self._check_gate4_minefields(var_dir, c6_list, cutoff, allow_cninfo_live=allow_cninfo_live)
+        idx_excl_map = self._collect_active_index_exclusions(var_dir, cutoff, tdays_all)
         sci_score = self._get_scientific_score()
 
         candidates: List[Dict[str, Any]] = []
         upcoming_6m: List[Dict[str, Any]] = []
         avoid_list: List[Dict[str, Any]] = []
+        orth_u3_count = 0
+        orth_idx_count = 0
+        orth_samples: List[Dict[str, str]] = []
 
         for r in sub_ipo.to_dict("records"):
             full_code = str(r["code"])
@@ -501,9 +578,9 @@ class IPOSubNewContrarianStrategy(BaseQuantStrategy):
             c_adj = raw_c * adj
             h_adj = df["high"].astype(float).values * adj
 
-            # Fill missing turnover_pct (e.g. brand-new tdx_pack bars) via PIT float_a_shares
+            # Fill missing turnover_pct via strictly PIT unlimited_shares / float_a_shares
             sh_info = sh_map.get(c6) or {}
-            float_sh = float(sh_info.get("float_a_shares") or 0.0)
+            float_sh = float(sh_info.get("unlimited_shares") or sh_info.get("float_a_shares") or 0.0)
             if float_sh > 0:
                 calc_turn = (vol / float_sh) * 100.0
                 turn = np.where(np.isfinite(turn) & (turn > 0), turn, calc_turn)
@@ -531,7 +608,6 @@ class IPOSubNewContrarianStrategy(BaseQuantStrategy):
             turn_5d = float(np.mean(turn_fin[-min(5, len(turn_fin)) :])) if len(turn_fin) else 25.0
             adv20_yi = float(np.nanmean(amt[-min(20, tau) :])) / 1e8
 
-            # Compute 5d and 20d excess vs CSI 1000
             last_d = dstrs[-1]
             bi = bm_d2i.get(last_d)
             if bi is None:
@@ -545,10 +621,25 @@ class IPOSubNewContrarianStrategy(BaseQuantStrategy):
 
             d1_ret = (raw_c[0] / issue_px_raw - 1.0) if issue_px_raw > 0 else 0.0
             mcap_yi = round((float(sh_info.get("total_shares") or 0.0) * cur_px) / 1e8, 1)
-            if mcap_yi <= 0 and float(turn[-1] or 0.0) > 0.1:
-                mcap_yi = round((float(amt[-1]) / (float(turn[-1]) / 100.0)) / 1e8, 1)
+            float_mcap_yi = round((float_sh * cur_px) / 1e8, 2) if float_sh > 0 else 0.0
+            if float_mcap_yi <= 0:
+                lo_fc = max(0, tau - 5)
+                tv_fc = turn[lo_fc:tau]
+                av_fc = amt[lo_fc:tau]
+                v_fc = np.isfinite(tv_fc) & (tv_fc > 0.05) & np.isfinite(av_fc) & (av_fc > 0)
+                if v_fc.any():
+                    float_mcap_yi = round(float(np.median(av_fc[v_fc] / (tv_fc[v_fc] / 100.0))) / 1e8, 2)
+                else:
+                    float_mcap_yi = 15.0
+            if mcap_yi <= 0:
+                mcap_yi = round(float_mcap_yi, 1)
 
-            # Retail Frenzy & 12m Original Owner Lockup Avoid List
+            # Determine exact execution trading date before Sleeve A timing match!
+            exec_date = cutoff if cutoff > last_d else (self.hub.get_next_trading_day(cutoff, include_self=False) if tdays_all else cutoff)
+            is_u3_covered = bool(tau >= 60 and (20.0 <= float_mcap_yi <= 250.0) and adv20_yi >= 0.50)
+            idx_excl_reason = idx_excl_map.get(c6)
+
+            # Retail Frenzy (incl. verified Day 0-10 ML non-tradable drift) & 12m Original Owner Lockup Avoid List
             if tau <= 15:
                 avoid_list.append(
                     {
@@ -559,7 +650,7 @@ class IPOSubNewContrarianStrategy(BaseQuantStrategy):
                         "rel_issue_pct": round(rel_issue * 100.0, 1),
                         "d1_ret_pct": round(d1_ret * 100.0, 1),
                         "turn_5d_pct": round(turn_5d, 1),
-                        "avoid_reason": f"上市仅第 {tau} 交易日 (首周盲目接力实证跑输 -5.03% / 胜率仅29%，禁止追高抄底)",
+                        "avoid_reason": f"上市仅第 {tau} 交易日 (0–10日分时与日频ML均值-2.2%~-4.2%，扣费后Top5%仍无正超额，禁止做多)",
                     }
                 )
             elif c6 in lk_orig_avoid:
@@ -572,51 +663,97 @@ class IPOSubNewContrarianStrategy(BaseQuantStrategy):
                         "rel_issue_pct": round(rel_issue * 100.0, 1),
                         "d1_ret_pct": round(d1_ret * 100.0, 1),
                         "turn_5d_pct": round(turn_5d, 1),
-                        "avoid_reason": f"将于 {lk_orig_avoid[c6]} 迎来12个月原始股东解禁 (安慰剂实证超跌买入亦无超额 -0.04%)",
+                        "avoid_reason": f"将于 {lk_orig_avoid[c6]} 迎来12个月原始股东解禁 (安慰剂实证超跌买入无显著超额)",
                     }
                 )
 
-            # Track 6m Institutional Lockup Radar
+            # Track 6m Institutional Lockup Radar & tightened F+0 / F+1-conditional window
             stock_inst_lks = inst_lk_by_c6.get(c6, [])
             active_6m_lk: Optional[Dict[str, Any]] = None
+            active_lk_mode = ""
+            active_ret_f0 = 0.0
+            active_pre_metrics: Tuple[float, float, float, float] = (
+                float(ex20) if np.isfinite(ex20) else np.nan,
+                float(dd_high),
+                float(turn_5d),
+                float(rel_issue),
+            )
+
             for lk_r in stock_inst_lks:
                 fd_raw = str(lk_r["fd"])
-                # Resolve first trading day >= fd_raw
                 fd_td = self.hub.get_next_trading_day(fd_raw, include_self=True) if tdays_all else fd_raw
-                f_plus_2 = self.hub.shift_trading_days(fd_td, 2) if tdays_all else fd_td
+                f_plus_1 = self.hub.get_next_trading_day(fd_td, include_self=False) if tdays_all else fd_td
                 if d_minus_12_cal <= fd_td <= d_plus_60_cal:
-                    if cutoff < fd_td:
-                        stage_lbl = "解禁前散户恐慌观察期 (实证[F-11,F-1]平均跑输-1.60%，静待F+1)"
-                    elif fd_td <= cutoff <= f_plus_2:
-                        stage_lbl = "F+1~F+3 网下筹码出清买入窗"
+                    # Pre-unlock metrics measured cleanly at F-1 bar
+                    pre_ex20 = float(ex20) if np.isfinite(ex20) else np.nan
+                    pre_dd = float(dd_high)
+                    pre_t5 = float(turn_5d)
+                    pre_rel = float(rel_issue)
+                    ret_f0 = 0.0
+                    if last_d == fd_td and tau >= 22 and bi >= 21:
+                        pre_ex20 = (c_adj[-2] / c_adj[-22] - 1.0) - (bm_c[bi - 1] / bm_c[bi - 21] - 1.0)
+                        pre_rel = c_adj[-2] / issue_px_adj - 1.0
+                        pre_dd = c_adj[-2] / float(np.max(h_adj[:-1])) - 1.0 if len(h_adj) > 1 else pre_dd
+                        if len(turn_fin) > 1:
+                            t_slice = turn_fin[-min(6, len(turn_fin)) : -1]
+                            if len(t_slice):
+                                pre_t5 = float(np.mean(t_slice))
+                        ret_f0 = (raw_c[-1] / raw_pre[-1] - 1.0) if raw_pre[-1] > 0 else (c_adj[-1] / c_adj[-2] - 1.0)
+
+                    oversold_ok = bool(
+                        80 <= tau <= 170
+                        and np.isfinite(pre_ex20)
+                        and pre_ex20 <= -0.07
+                        and pre_rel <= 0.90
+                        and pre_t5 <= 8.0
+                        and pre_dd <= -0.20
+                    )
+
+                    lk_mode_cand = ""
+                    if exec_date < fd_td:
+                        stage_lbl = "解禁前散户恐慌观察期 (实证[F-11,F-1]平均跑输-1.60%，静待F+0解禁日早盘)"
+                    elif exec_date == fd_td:
+                        stage_lbl = "F+0 解禁当日早盘黄金买点 (8年胜率70.9% · 超额+2.98%)"
+                        lk_mode_cand = "F0_OPEN"
+                    elif exec_date == f_plus_1:
+                        if ret_f0 > 0.04:
+                            stage_lbl = f"F+0 当日已大涨 {ret_f0*100:+.1f}% (>+4%) · 放弃F+1追高"
+                        elif ret_f0 <= -0.015:
+                            stage_lbl = f"F+0 恐慌深洗 ({ret_f0*100:+.1f}%) · F+1 早盘高赔率出清买点"
+                            lk_mode_cand = "F1_SHAKEOUT"
+                        else:
+                            stage_lbl = "F+1 解禁次日早盘条件买点 (F+0未抢跑)"
+                            lk_mode_cand = "F1_OPEN"
                     else:
-                        stage_lbl = "解禁已过窗口"
+                        stage_lbl = "解禁黄金窗(F+0/F+1)已过 · F+2起α衰减不追"
+
+                    if idx_excl_reason:
+                        stage_lbl += f"（已剥离：{idx_excl_reason}）"
+                    elif is_u3_covered:
+                        stage_lbl += "（已交由全天候 O6 定价 · 避免重叠加分）"
+
                     lk_entry = {
                         "code": c6,
                         "name": live_nm,
                         "free_date": fd_raw,
                         "free_trade_date": fd_td,
-                        "f_plus_1_date": self.hub.get_next_trading_day(fd_td, include_self=False) if tdays_all else fd_td,
+                        "f_plus_1_date": f_plus_1,
                         "tau": tau,
                         "current_price": round(cur_px, 2),
-                        "rel_issue_pct": round(rel_issue * 100.0, 1),
-                        "ex20_pct": round(float(ex20) * 100.0, 1) if np.isfinite(ex20) else None,
-                        "dd_high_pct": round(dd_high * 100.0, 1),
-                        "turn_5d_pct": round(turn_5d, 1),
+                        "rel_issue_pct": round(pre_rel * 100.0, 1),
+                        "ex20_pct": round(float(pre_ex20) * 100.0, 1) if np.isfinite(pre_ex20) else None,
+                        "dd_high_pct": round(pre_dd * 100.0, 1),
+                        "turn_5d_pct": round(pre_t5, 1),
                         "lift_cap_yi": round(float(lk_r.get("LIFT_MARKET_CAP") or 0.0) / 1e4, 2),
                         "stage_label": stage_lbl,
-                        "qualifies_oversold": bool(
-                            80 <= tau <= 170
-                            and np.isfinite(ex20)
-                            and ex20 <= -0.07
-                            and rel_issue <= 0.90
-                            and turn_5d <= 8.0
-                            and dd_high <= -0.20
-                        ),
+                        "qualifies_oversold": oversold_ok,
                     }
                     upcoming_6m.append(lk_entry)
-                    if fd_td <= cutoff <= f_plus_2:
+                    if lk_mode_cand:
                         active_6m_lk = lk_entry
+                        active_lk_mode = lk_mode_cand
+                        active_ret_f0 = ret_f0
+                        active_pre_metrics = (pre_ex20, pre_dd, pre_t5, pre_rel)
 
             mine_reasons = minefield_map.get(c6) or []
             if tau < 20 or tau > 230 or amt[-1] < 15_000_000:
@@ -626,28 +763,43 @@ class IPOSubNewContrarianStrategy(BaseQuantStrategy):
             lks_all_dates = lk_all_map.get(c6, [])
             has_upcoming_lk_15d = any(cutoff < fd <= d_plus_15_td for fd in lks_all_dates)
 
-            # Evaluate Sleeve A (6m Institutional Lockup Clearing) & Sleeve B (Near-Issue Washout)
+            # Hard Cross-Strategy Orthogonalization: NEVER overlap U3 O6 or 5 traded index strategies!
+            if idx_excl_reason:
+                orth_idx_count += 1
+                if len(orth_samples) < 8:
+                    orth_samples.append({"code": c6, "name": live_nm, "reason": idx_excl_reason})
+                continue
+            if is_u3_covered:
+                orth_u3_count += 1
+                if len(orth_samples) < 8:
+                    orth_samples.append(
+                        {"code": c6, "name": live_nm, "reason": f"落入全天候 O6 池(tau={tau}·流通{float_mcap_yi:.0f}亿·ADV{adv20_yi:.2f}亿)"}
+                    )
+                continue
+
+            # Evaluate Sleeve A (6m Institutional Lockup Clearing at F+0/F+1) & Sleeve B (O6 Blind-Spot Washout)
             buy_sleeve: Optional[str] = None
             exp_ev = 0.0
             rationale = ""
+            p_ex20, p_dd, p_t5, p_rel = active_pre_metrics
 
-            if (
-                active_6m_lk is not None
-                and not mine_reasons
-                and 80 <= tau <= 170
-                and np.isfinite(ex20)
-                and ex20 <= -0.07
-                and rel_issue <= 0.90
-                and turn_5d <= 8.0
-                and dd_high <= -0.20
-            ):
+            if active_6m_lk is not None and not mine_reasons and active_6m_lk["qualifies_oversold"]:
                 buy_sleeve = "IPO_6M_INST_LOCKUP_CLEARING"
-                exp_ev = round(min(2.45, 1.95 + max(0.0, (-float(ex20) - 0.07) * 3.5) + (0.15 if rel_issue <= 0 else 0.0)), 2)
+                f0_bonus = 0.25 if active_lk_mode == "F1_SHAKEOUT" else (0.15 if active_lk_mode == "F0_OPEN" else 0.0)
+                exp_ev = round(min(2.60, 2.05 + max(0.0, (-float(p_ex20) - 0.07) * 3.5) + (0.15 if p_rel <= 0 else 0.0) + f0_bonus), 2)
+                win_tag = (
+                    f"F+0 解禁当日 {exec_date} 早盘黄金买点（8年正交纯盲区胜率70.8%·均值+3.48%）"
+                    if active_lk_mode == "F0_OPEN"
+                    else (
+                        f"F+0 恐慌深洗 {active_ret_f0*100:+.1f}% → F+1 次日 {exec_date} 高赔率买点（实证23-26均值+8.01%）"
+                        if active_lk_mode == "F1_SHAKEOUT"
+                        else f"F+1 次日 {exec_date} 条件买点（F+0未大涨抢跑）"
+                    )
+                )
                 rationale = (
-                    f"[6个月网下机构解禁出清·F+1买点] 解禁日 {active_6m_lk['free_trade_date']} 已落地，"
-                    f"解禁前20日跑输中证1000 {ex20*100:+.1f}%、较上市高点回撤 {dd_high*100:.1f}%、"
-                    f"5日换手降至 {turn_5d:.1f}%、距发行价 {rel_issue*100:+.1f}%（非暴利砸盘区）；"
-                    f"8年实证同条件15日平均超额 +2.90%（非12月原始股安慰剂 -0.04%）。"
+                    f"[6个月网下机构解禁出清·{win_tag}] 解禁日 {active_6m_lk['free_trade_date']}，"
+                    f"解禁前20日跑输中证1000 {p_ex20*100:+.1f}%、回撤 {p_dd*100:.1f}%、"
+                    f"5日换手 {p_t5:.1f}%、距发行价 {p_rel*100:+.1f}%；已剔除O6及指数重合，达+18%次日止盈或满15日轮出。"
                 )
             elif (
                 not mine_reasons
@@ -660,14 +812,13 @@ class IPOSubNewContrarianStrategy(BaseQuantStrategy):
                 and ex5 <= -0.10
             ):
                 buy_sleeve = "IPO_NEAR_ISSUE_WASHOUT"
-                exp_ev = round(min(2.15, 1.65 + max(0.0, (-float(ex5) - 0.10) * 2.5) + (0.15 if rel_issue < 0 else 0.0)), 2)
+                exp_ev = round(min(2.35, 1.85 + max(0.0, (-float(ex5) - 0.10) * 2.5) + (0.15 if rel_issue < 0 else 0.0)), 2)
                 rationale = (
-                    f"[破发/近发行价缩量恐慌洗盘·次日低吸] 上市第 {tau} 天且最新财报盈利，"
-                    f"当前股价较发行价 {rel_issue*100:+.1f}%（贴近网下机构询价锚）、5日均换手已萎缩至 {turn_5d:.1f}%、"
-                    f"近5日超额急跌 {ex5*100:+.1f}% 且未来15交易日无限售解禁；8年实证15日平均超额 +1.94%。"
+                    f"[破发/近发行价缩量恐慌洗盘·O6盲区低吸] 上市第 {tau} 天且最新财报盈利（流通 {float_mcap_yi:.1f}亿，与O6零重叠），"
+                    f"当前较发行价 {rel_issue*100:+.1f}%、5日换手降至 {turn_5d:.1f}%、"
+                    f"近5日超额急跌 {ex5*100:+.1f}% 且未来15日无限售解禁；8年实证月度超额 +2.69% (t=+3.02)，达+18%次日止盈或15日轮出。"
                 )
 
-            # Near-trigger WATCH diagnostics (only for clean, profitable, low-premium/oversold sub-new stocks)
             if buy_sleeve is None:
                 if mine_reasons or not is_prof:
                     continue
@@ -681,7 +832,7 @@ class IPOSubNewContrarianStrategy(BaseQuantStrategy):
                     rationale = (
                         f"[观察哨·静待6m解禁出清] 将于 {u0['free_trade_date']} 首发机构配售解禁，"
                         f"当前距发行价 {rel_issue*100:+.1f}%、20日超额 {ex20*100:+.1f}%、换手 {turn_5d:.1f}%；"
-                        f"切勿在解禁前抢跑（[F-11,F-1]平均跑输-1.60%），耐心等待 {u0['f_plus_1_date']} 开盘再行核验。"
+                        f"切勿在解禁前抢跑（[F-11,F-1]平均跑输-1.60%），耐心等待解禁当日 {u0['free_trade_date']} 早盘触发。"
                     )
                     ev_type = "IPO_6M_LOCKUP_WATCH"
                 else:
@@ -699,10 +850,9 @@ class IPOSubNewContrarianStrategy(BaseQuantStrategy):
                 ev_type = buy_sleeve
 
             q_score = _unified_score_15d(exp_ev, hold_days=15.0, sci_score=sci_score)
-            planned_exit = self.hub.shift_trading_days(cutoff, 15) if tdays_all else (d_cut + timedelta(days=22)).isoformat()
+            planned_exit = self.hub.shift_trading_days(exec_date, 15) if tdays_all else (d_cut + timedelta(days=22)).isoformat()
             max_chase_pct = round(min(2.0, max(1.2, exp_ev * 0.65)), 1)
             buy_limit_px = round(prev_c * (1.0 + max_chase_pct / 100.0), 2)
-            exec_date = cutoff if cutoff > last_d else (self.hub.get_next_trading_day(cutoff, include_self=False) if tdays_all else cutoff)
 
             candidates.append(
                 {
@@ -720,6 +870,7 @@ class IPOSubNewContrarianStrategy(BaseQuantStrategy):
                     "suggested_buy_limit_price": buy_limit_px,
                     "max_chase_pct": max_chase_pct,
                     "admc_yi": mcap_yi,
+                    "float_mcap_yi": float_mcap_yi,
                     "adv20_yi": round(adv20_yi, 2),
                     "tau": tau,
                     "ipo_date": str(r["ipo_str"])[:10],
@@ -731,7 +882,7 @@ class IPOSubNewContrarianStrategy(BaseQuantStrategy):
                     "ex20_pct": round(float(ex20) * 100.0, 1) if np.isfinite(ex20) else None,
                     "planned_exit_date": planned_exit,
                     "entry_window": (
-                        f"建议 {exec_date} 09:30~09:40 限价 ≤¥{buy_limit_px:.2f} 逢低买入"
+                        f"建议 {exec_date} 09:30~09:40 限价 ≤¥{buy_limit_px:.2f} 逢低买入（期间+18%次日早盘止盈）"
                         if direction == "BUY"
                         else "暂不买入 · 等待触发条件达标"
                     ),
@@ -748,6 +899,9 @@ class IPOSubNewContrarianStrategy(BaseQuantStrategy):
             "scanned_ipos": len(sub_ipo),
             "buy_count": sum(1 for c in candidates if c["direction"] == "BUY"),
             "watch_count": sum(1 for c in candidates if c["direction"] == "WATCH"),
+            "orthogonal_excluded_u3_count": orth_u3_count,
+            "orthogonal_excluded_index_count": orth_idx_count,
+            "orthogonal_excluded_samples": orth_samples,
         }
 
     def generate_signals(
@@ -797,10 +951,10 @@ class IPOSubNewContrarianStrategy(BaseQuantStrategy):
                         expected_peak_window=f"持有 15 个交易日至 {c['planned_exit_date']} 退潮修复完成",
                         target_exit_date=str(c["planned_exit_date"]),
                         expected_holding_days=15,
-                        take_profit_pct=16.0,
+                        take_profit_pct=18.0,
                         stop_loss_pct=0.0,
                         time_stop_rule="满 15 个交易日（约3周）纪律轮出，避免长期沦为僵尸次新",
-                        crowding_exit_rule="若期间换手率突然飙升 >15% 且累计大涨 >18% 可提前逢高兑现",
+                        crowding_exit_rule="持有期内若收盘较买入价累计上涨 ≥+18%（实证高原+16%~+18%，t=+3.42），次日早盘纪律止盈兑现；否则满15交易日轮出",
                     ),
                     factor_scores={
                         "rel_issue_pct": float(c["rel_issue_pct"]),
@@ -819,9 +973,9 @@ class IPOSubNewContrarianStrategy(BaseQuantStrategy):
                         "ex20_pct": c["ex20_pct"],
                         "suggested_buy_limit_price": c["suggested_buy_limit_price"],
                         "max_chase_pct": c["max_chase_pct"],
-                        "empirical_win_rate_pct": 63.6,
-                        "empirical_worst_period_pct": -10.8,
-                        "return_interval_label": "-8.5% ~ +14.8% (80%实证区间)",
+                        "empirical_win_rate_pct": 66.7,
+                        "empirical_worst_period_pct": -17.7,
+                        "return_interval_label": "-8.9% ~ +16.5% (80%实证区间)",
                     },
                 )
             )
@@ -920,8 +1074,8 @@ class IPOSubNewContrarianStrategy(BaseQuantStrategy):
                     "planned_exit_date": c["planned_exit_date"],
                     "occupied_days_label": "15 交易日",
                     "expected_return_pct": c["expected_return_pct"],
-                    "return_interval_label": "-8.5% ~ +14.8% (80%区间)",
-                    "win_rate_pct": 63.6,
+                    "return_interval_label": "-8.9% ~ +16.5% (80%区间)",
+                    "win_rate_pct": 66.7,
                     "tau": c["tau"],
                     "ipo_date": c["ipo_date"],
                     "issue_price": c["issue_price"],
@@ -951,19 +1105,20 @@ class IPOSubNewContrarianStrategy(BaseQuantStrategy):
                 "active_buy_count": len(buy_cands),
                 "beats_hurdle_count": sum(1 for x in enriched_cands if x["beats_hurdle"]),
                 "rule_note": (
-                    "当前处于6/12月中证大调仓黄金窗，新股策略严格作为可选低仓位卫星对比；"
+                    "当前处于6/12月中证大调仓黄金窗，新股策略严格作为可选低仓位卫星对比（已剔除指数/O6重合，零共振加分）；"
                     if in_csi_window
-                    else "当前非指数大调仓窗，新股深度错杀信号与全天候 O6 第5名按全站统一15日口径同台竞价（单股上限≤20%）。"
+                    else "当前非指数大调仓窗，新股深度错杀信号已硬性剥离 O6 与 5 大指数覆盖池，仅在盲区与全天候 O6 第5名按全站统一15日口径同台竞价（单股上限≤20%）。"
                 ),
             },
             "strategy_meta": {
-                "scientific_score": float(champ.get("scientific_score") or 72.39),
-                "excess_per_period_pct": float(champ.get("excess_per_period_pct") or 2.39),
-                "t_stat": float(champ.get("t_stat") or 3.14),
-                "dsr_prob": float(champ.get("deflated_sharpe_prob") or 0.9867),
-                "win_rate_pct": float(champ.get("oos_win_rate_pct") or 63.6),
-                "sample_size": int(champ.get("sample_size") or 445),
+                "scientific_score": float(champ.get("scientific_score") or 73.19),
+                "excess_per_period_pct": float(champ.get("excess_per_period_pct") or 2.96),
+                "t_stat": float(champ.get("t_stat") or 3.42),
+                "dsr_prob": float(champ.get("deflated_sharpe_prob") or 0.9896),
+                "win_rate_pct": float(champ.get("oos_win_rate_pct") or 66.7),
+                "sample_size": int(champ.get("sample_size") or 347),
                 "hold_days": 15,
+                "take_profit_pct": 18.0,
                 "single_stock_cap_pct": 20.0,
                 "total_satellite_cap_pct": 25.0,
             },

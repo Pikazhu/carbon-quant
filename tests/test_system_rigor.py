@@ -2641,26 +2641,37 @@ class TestCarbonQuantRigor(unittest.TestCase):
 
         sig_csi = _mk("001399", "csi_index_rebalance", "000300", 3.78, 15, 85.0)
         sig_240 = _mk("601168", "csi_index_rebalance", "000300", 2.61, 15, 76.0)
-        sig_ipo = _mk("001237", "ipo_subnew_contrarian", "000852", 2.05, 15, 68.2)
+        sig_u3 = _mk("002460", "u3_midsmall_multifactor", "000852", 1.05, 10, 67.5)
+        sig_star = _mk("688041", "star50_chinext_rebal", "000688", 1.80, 9, 68.0)
+        sig_ipo = _mk("001237", "ipo_subnew_contrarian", "000852", 2.15, 15, 69.2)
+        # Deliberate adversarial duplicates on U3 / STAR50 codes + minor satellite overlap on separate IPO code 001238
+        sig_ipo_u3_dup = _mk("002460", "ipo_subnew_contrarian", "000852", 2.40, 15, 71.0)
+        sig_ipo_star_dup = _mk("688041", "ipo_subnew_contrarian", "000852", 2.40, 15, 71.0)
+        sig_ipo_minor = _mk("001238", "ipo_subnew_contrarian", "000852", 2.15, 15, 69.2)
+        sig_chip_dup = _mk("001238", "chip_concentration", "000852", 0.30, 10, 45.0)
+        sig_buyback_dup = _mk("001238", "share_buyback_event", "000852", 0.40, 20, 42.0)
         sig_cal = _mk("510300", "calendar_beta_etf", "000300", 1.35, 20, 62.0)
-        fake_risk = {c: {"regime": "general", "total_penalty": 0.0, "penalties": [], "fund_crowding": None} for c in ("001399", "601168", "001237", "510300")}
+        fake_risk = {
+            c: {"regime": "general", "total_penalty": 0.0, "penalties": [], "fund_crowding": None}
+            for c in ("001399", "601168", "002460", "688041", "001237", "001238", "510300")
+        }
         with patch.object(comp.rebalance_strat, "generate_cycle_signals", return_value=[sig_csi, sig_240]), \
              patch.object(comp.weight_strat, "generate_signals", return_value=[]), \
-             patch.object(comp.star50_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.star50_strat, "generate_signals", return_value=[sig_star]), \
              patch.object(comp.csi1000_strat, "generate_signals", return_value=[]), \
-             patch.object(comp.u3_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.u3_strat, "generate_signals", return_value=[sig_u3]), \
              patch.object(comp.calendar_strat, "generate_signals", return_value=[sig_cal]), \
              patch.object(comp.div_fcf_strat, "generate_signals", return_value=[]), \
              patch.object(comp.hstech_strat, "generate_signals", return_value=[]), \
-             patch.object(comp.chip_strat, "generate_signals", return_value=[]), \
+             patch.object(comp.chip_strat, "generate_signals", return_value=[sig_chip_dup]), \
              patch.object(comp.pead_strat, "generate_signals", return_value=[]), \
              patch.object(comp.momentum_strat, "generate_signals", return_value=[]), \
-             patch.object(comp.buyback_strat, "generate_signals", return_value=[]), \
-             patch.object(comp.ipo_subnew_strat, "generate_signals", return_value=[sig_ipo]), \
+             patch.object(comp.buyback_strat, "generate_signals", return_value=[sig_buyback_dup]), \
+             patch.object(comp.ipo_subnew_strat, "generate_signals", return_value=[sig_ipo, sig_ipo_u3_dup, sig_ipo_star_dup, sig_ipo_minor]), \
              patch.object(comp.risk_overlay, "evaluate_batch", return_value=fake_risk), \
              patch.object(comp.hub, "get_live_quotes", return_value={}):
-            out_default = comp.build_recommendations(enable_companion_strategies=True, top_k=10)
-            out_with_ipo = comp.build_recommendations(enable_companion_strategies=True, top_k=10, enable_optional_ipo=True)
+            out_default = comp.build_recommendations(enable_companion_strategies=True, top_k=15)
+            out_with_ipo = comp.build_recommendations(enable_companion_strategies=True, top_k=15, enable_optional_ipo=True)
         by_def = {r["code"]: r for r in out_default["recommendations"]}
         by_opt = {r["code"]: r for r in out_with_ipo["recommendations"]}
         self.assertNotIn("001237", by_def)
@@ -2669,6 +2680,15 @@ class TestCarbonQuantRigor(unittest.TestCase):
         self.assertGreater(by_opt["601168"]["final_score"], by_opt["001237"]["final_score"])
         self.assertGreater(by_opt["001237"]["final_score"], by_opt["510300"]["final_score"])
         self.assertEqual(by_opt["001237"]["risk_tier_code"], "HIGH_BETA_AGGRESSIVE")
+        # Core strategy invariance & zero resonance bonus assertions:
+        self.assertEqual(by_opt["002460"]["final_score"], by_def["002460"]["final_score"])
+        self.assertEqual(by_opt["002460"]["expected_return_pct"], by_def["002460"]["expected_return_pct"])
+        self.assertEqual(by_opt["688041"]["final_score"], by_def["688041"]["final_score"])
+        self.assertEqual(by_opt["688041"]["strategy_id"], "star50_chinext_rebal")
+        self.assertEqual(by_opt["001238"]["resonance_bonus"], 0.0)
+        self.assertFalse(
+            any(b.get("key") == "resonance" for b in ((by_opt["001238"].get("scenario_forecast") or {}).get("breakdown") or []))
+        )
 
         # 4. Read-only optional order overlay + API contract + zero SQLite mutation
         eng = PortfolioOrderEngine()
@@ -2677,19 +2697,19 @@ class TestCarbonQuantRigor(unittest.TestCase):
             "strategy_id": "ipo_subnew_contrarian",
             "as_of_date": "2026-12-01",
             "hurdle_comparison": {"competing_strategy_label": "全天候 O6", "hurdle_score": 65.7, "beats_hurdle_count": 1},
-            "strategy_meta": {"scientific_score": 72.39, "excess_per_period_pct": 2.39, "t_stat": 3.14, "dsr_prob": 0.9867, "win_rate_pct": 63.6, "sample_size": 445},
+            "strategy_meta": {"scientific_score": 73.19, "excess_per_period_pct": 2.96, "t_stat": 3.42, "dsr_prob": 0.9896, "win_rate_pct": 66.7, "sample_size": 347},
             "candidates": [
                 {
                     "code": "001237", "name": "惠康科技", "market": "SZ", "strategy_id": "ipo_subnew_contrarian",
                     "event_type": "IPO_6M_INST_LOCKUP_CLEARING", "direction": "BUY", "beats_hurdle": True,
                     "action_label": "可选配置 20% (过门槛)", "risk_tier_code": "HIGH_BETA_AGGRESSIVE",
                     "risk_tier_badge": "⚡ 高弹性·高波动", "target_weight_pct": 20.0, "ref_amount_200w_wan": 40.0,
-                    "final_score": 68.2, "quant_score": 68.2, "current_price": 37.70,
+                    "final_score": 69.2, "quant_score": 69.2, "current_price": 37.70,
                     "suggested_buy_limit_price": 38.25, "gap_up_score_rule": "限价38.25",
-                    "entry_window": "建议 2026-12-02 09:30~09:40 限价 ≤¥38.25", "expected_holding_days": 15,
+                    "entry_window": "建议 2026-12-02 09:30~09:40 限价 ≤¥38.25（期间+18%次日早盘止盈）", "expected_holding_days": 15,
                     "planned_exit_date": "2026-12-23", "occupied_days_label": "15 交易日",
-                    "expected_return_pct": 2.05, "return_interval_label": "-8.5% ~ +14.8% (80%区间)",
-                    "win_rate_pct": 63.6, "plain_reason": "测试信号",
+                    "expected_return_pct": 2.15, "return_interval_label": "-8.9% ~ +16.5% (80%区间)",
+                    "win_rate_pct": 66.7, "plain_reason": "测试信号",
                 }
             ],
             "upcoming_6m_unlocks": [],
@@ -2736,6 +2756,18 @@ class TestCarbonQuantRigor(unittest.TestCase):
         self.assertLess(i_ipo, i_ops)
         self.assertIn('id="v2ChkIncludeOptIpo"', v2_html)
         self.assertIn('id="v2IpoCandidatesBody"', v2_html)
+
+        # 6. Empirical JSON sections, +18% TP rule, and orthogonal diagnostics
+        emp_json = strat_live.load_empirical_report()
+        self.assertIn("lockup_timing_curve", emp_json)
+        self.assertIn("cross_strategy_overlap_audit", emp_json)
+        self.assertIn("day1_to_10_ml_audit", emp_json)
+        for s in hist_sigs:
+            self.assertEqual(float(s.sell_plan.take_profit_pct), 18.0)
+        if strat_live.hub.has_var_warehouse():
+            _, _, _, diag_meta = strat_live._scan_universe_features(cutoff="2026-12-01", allow_live_quotes=False, allow_cninfo_live=False)
+            self.assertIn("orthogonal_excluded_u3_count", diag_meta)
+            self.assertIn("orthogonal_excluded_index_count", diag_meta)
 
 
 if __name__ == "__main__":
