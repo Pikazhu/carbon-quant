@@ -186,7 +186,7 @@ def _portfolio_snapshot_stamp(hub: Any, t_ctx: Dict[str, Any]) -> str:
     except Exception:
         u3_mtime = "0"
     return (
-        f"v7|{t_ctx['target_action_date']}|{session_bucket(t_ctx)}|"
+        f"v8|{t_ctx['target_action_date']}|{session_bucket(t_ctx)}|"
         f"{rec_ts}|{u3_mtime}|{hub.get_portfolio_revision_stamp()}"
     )
 
@@ -294,7 +294,7 @@ def build_portfolio_orders_snapshot(
         max_age_sec=max_age,
         force_refresh=force_refresh,
         allow_stale_revalidate=allow_swr,
-        schema_prefix="v7|",
+        schema_prefix="v8|",
     )
     out = dict(data)
     out["trading_context"] = t_ctx
@@ -331,7 +331,7 @@ def build_portfolio_performance_snapshot(
         max_age_sec=max_age,
         force_refresh=force_refresh,
         allow_stale_revalidate=allow_swr,
-        schema_prefix="v7|",
+        schema_prefix="v8|",
     )
     out = dict(data)
     out["trading_context"] = t_ctx

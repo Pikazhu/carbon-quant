@@ -2913,6 +2913,22 @@ class DataHub:
                         now_iso,
                     ),
                 )
+                # Purge strictly older smaller/equal top_k rows for the same view so stale smaller keys never linger
+                conn.execute(
+                    """
+                    DELETE FROM recommendation_cache
+                    WHERE selection_mode=? AND indices_key=? AND enable_companion=?
+                      AND top_k <= ? AND cache_key != ? AND generated_at < ?
+                    """,
+                    (
+                        selection_mode,
+                        indices_key,
+                        1 if enable_companion else 0,
+                        int(top_k),
+                        ck,
+                        now_iso,
+                    ),
+                )
                 conn.execute("COMMIT")
             except Exception:
                 try:
@@ -2934,17 +2950,17 @@ class DataHub:
         ck = self.make_recommendation_cache_key(selection_mode, indices_key, enable_companion, top_k)
         conn = self._connect()
         try:
-            row = conn.execute("SELECT * FROM recommendation_cache WHERE cache_key=?", (ck,)).fetchone()
+            # Always pick the freshest superset snapshot (top_k >= requested) so an older smaller-top_k row never shadows a fresher one
+            row = conn.execute(
+                """
+                SELECT * FROM recommendation_cache
+                WHERE selection_mode=? AND indices_key=? AND enable_companion=? AND top_k >= ?
+                ORDER BY generated_at DESC, top_k DESC LIMIT 1
+                """,
+                (selection_mode, indices_key, 1 if enable_companion else 0, int(top_k)),
+            ).fetchone()
             if row is None:
-                # Fallback: reuse cached snapshot for same mode/indices/companion with top_k >= requested
-                row = conn.execute(
-                    """
-                    SELECT * FROM recommendation_cache
-                    WHERE selection_mode=? AND indices_key=? AND enable_companion=? AND top_k >= ?
-                    ORDER BY generated_at DESC LIMIT 1
-                    """,
-                    (selection_mode, indices_key, 1 if enable_companion else 0, int(top_k)),
-                ).fetchone()
+                row = conn.execute("SELECT * FROM recommendation_cache WHERE cache_key=?", (ck,)).fetchone()
             if row is None:
                 return None
             d = dict(row)

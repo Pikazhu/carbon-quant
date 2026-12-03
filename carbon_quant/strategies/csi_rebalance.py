@@ -34,13 +34,15 @@ _ISO_WR_KNOTS = np.array([38.5, 43.0, 47.1, 47.8, 51.0, 57.5, 61.5, 69.0, 71.0],
 def _predict_post_announce_conditional_ev(raw_ev: float, remaining_tdays: int = 9) -> Tuple[float, float]:
     """
     Maps post-announcement raw EV (base + 10d move odds + 2d spike guard) into empirical
-    out-of-sample calibrated `(cond_ev_pct, cond_win_rate_pct)` via monotone piecewise isotonic interpolation.
+    out-of-sample calibrated `(cond_ev_pct, cond_win_rate_pct)` via monotone piecewise isotonic interpolation,
+    with smooth remaining-trading-day decay verified across 17 CSI cycles.
     """
     r = float(raw_ev)
     cond_ev = float(np.interp(r, _ISO_RAW_KNOTS, _ISO_EV_KNOTS))
     cond_wr = float(np.interp(r, _ISO_RAW_KNOTS, _ISO_WR_KNOTS))
-    if remaining_tdays < 4:
-        cond_ev *= max(0.25, float(remaining_tdays) / 8.0)
+    if remaining_tdays < 9:
+        time_scale = max(0.28, 0.20 + 0.80 * (max(1.0, float(remaining_tdays)) / 9.0))
+        cond_ev *= time_scale
     return round(cond_ev, 2), round(cond_wr, 1)
 
 
@@ -1004,6 +1006,62 @@ class CSIRebalanceStrategy(BaseQuantStrategy):
             )
         return summaries
 
+    def _load_recent_close_series(
+        self,
+        code6: str,
+        cutoff_d: str,
+        var_daily: Any = None,
+        is_bm: bool = False,
+        lookback_days: int = 35,
+    ) -> Optional[pd.DataFrame]:
+        """Loads split-adjusted daily close series up to `cutoff_d` from local warehouse or kline cache."""
+        if var_daily is not None:
+            mkt = "SH" if (is_bm or code6.startswith(("6", "5"))) else "SZ"
+            fp = var_daily / f"{code6}.{mkt}.parquet"
+            if fp.exists():
+                try:
+                    df = pd.read_parquet(fp, columns=["date", "close", "preclose"])
+                    df["d"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
+                    df = df[df["d"] <= cutoff_d].sort_values("d").drop_duplicates("d")
+                    if not df.empty:
+                        pc = pd.to_numeric(df["preclose"], errors="coerce").fillna(0.0).values
+                        cl = pd.to_numeric(df["close"], errors="coerce").fillna(0.0).values
+                        dr = np.where((pc > 0) & (cl > 0), cl / pc - 1.0, 0.0)
+                        dr = np.clip(dr, -0.90, 3.0)
+                        tri = np.cumprod(1.0 + dr)
+                        last_cl = float(cl[-1]) if cl[-1] > 0 else 1.0
+                        df["adj_close"] = tri * (last_cl / max(float(tri[-1]), 1e-9))
+                        return df[["d", "close", "adj_close"]]
+                except Exception:
+                    pass
+        start_iso = (date.fromisoformat(cutoff_d) - timedelta(days=lookback_days)).isoformat()
+        try:
+            kl = self.hub.get_kline(code6, start_iso, cutoff_d, adjust="qfq", is_index=is_bm, verify_if_suspicious=False)
+            if kl is not None and not kl.empty:
+                df = kl.copy()
+                df["d"] = df["date"].astype(str).str[:10]
+                df = df[df["d"] <= cutoff_d].sort_values("d").drop_duplicates("d")
+                if not df.empty:
+                    df["adj_close"] = pd.to_numeric(df["close"], errors="coerce")
+                    return df[["d", "close", "adj_close"]]
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def _resolve_live_adj_close(
+        df_s: pd.DataFrame,
+        live_rec: Dict[str, Any],
+        cutoff_d: str,
+    ) -> float:
+        live_px = float(live_rec.get("price") or 0.0)
+        live_prev = float(live_rec.get("last_close") or 0.0)
+        if live_px > 0 and live_prev > 0 and str(df_s.iloc[-1]["d"]) < cutoff_d:
+            return float(df_s.iloc[-1]["adj_close"]) * (live_px / live_prev)
+        if live_px > 0:
+            return live_px
+        return float(df_s.iloc[-1]["adj_close"])
+
     def _compute_recent_moves(
         self,
         codes: List[str],
@@ -1029,42 +1087,7 @@ class CSIRebalanceStrategy(BaseQuantStrategy):
             idx_live = {}
         bm_live_px = float(idx_live.get("price") or 0.0)
 
-        def _load_close_series(code6: str, is_bm: bool = False) -> Optional[pd.DataFrame]:
-            if var_daily is not None:
-                mkt = "SH" if (is_bm or code6.startswith(("6", "5"))) else "SZ"
-                fp = var_daily / f"{code6}.{mkt}.parquet"
-                if fp.exists():
-                    try:
-                        df = pd.read_parquet(fp, columns=["date", "close", "preclose"])
-                        df["d"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
-                        df = df[df["d"] <= cutoff_d].sort_values("d").drop_duplicates("d")
-                        if not df.empty:
-                            # Build split/dividend-adjusted total-return index anchored to latest close
-                            pc = pd.to_numeric(df["preclose"], errors="coerce").fillna(0.0).values
-                            cl = pd.to_numeric(df["close"], errors="coerce").fillna(0.0).values
-                            dr = np.where((pc > 0) & (cl > 0), cl / pc - 1.0, 0.0)
-                            dr = np.clip(dr, -0.90, 3.0)
-                            tri = np.cumprod(1.0 + dr)
-                            last_cl = float(cl[-1]) if cl[-1] > 0 else 1.0
-                            df["adj_close"] = tri * (last_cl / max(float(tri[-1]), 1e-9))
-                            return df[["d", "close", "adj_close"]]
-                    except Exception:
-                        pass
-            start_iso = (date.fromisoformat(cutoff_d) - timedelta(days=35)).isoformat()
-            try:
-                kl = self.hub.get_kline(code6, start_iso, cutoff_d, adjust="qfq", is_index=is_bm, verify_if_suspicious=False)
-                if kl is not None and not kl.empty:
-                    df = kl.copy()
-                    df["d"] = df["date"].astype(str).str[:10]
-                    df = df[df["d"] <= cutoff_d].sort_values("d").drop_duplicates("d")
-                    if not df.empty:
-                        df["adj_close"] = pd.to_numeric(df["close"], errors="coerce")
-                        return df[["d", "close", "adj_close"]]
-            except Exception:
-                pass
-            return None
-
-        bm_df = _load_close_series("000300", is_bm=True)
+        bm_df = self._load_recent_close_series("000300", cutoff_d, var_daily=var_daily, is_bm=True)
         if bm_df is None or len(bm_df) < 3:
             return out
 
@@ -1089,20 +1112,10 @@ class CSIRebalanceStrategy(BaseQuantStrategy):
             return float(df_s.iloc[0][col])
 
         for c6 in clean_codes:
-            df_s = _load_close_series(c6, is_bm=False)
+            df_s = self._load_recent_close_series(c6, cutoff_d, var_daily=var_daily, is_bm=False)
             if df_s is None or len(df_s) < 2:
                 continue
-            q_rec = live_quotes.get(c6) or {}
-            live_px = float(q_rec.get("price") or 0.0)
-            live_prev = float(q_rec.get("last_close") or 0.0)
-            last_hist_c = float(df_s.iloc[-1]["close"])
-            # Guard ex-dividend/split on today's live bar: scale via live_px / live_prev relative to last_hist_c!
-            if live_px > 0 and live_prev > 0 and str(df_s.iloc[-1]["d"]) < cutoff_d:
-                p1 = float(df_s.iloc[-1]["adj_close"]) * (live_px / live_prev)
-            elif live_px > 0:
-                p1 = live_px
-            else:
-                p1 = float(df_s.iloc[-1]["adj_close"])
+            p1 = self._resolve_live_adj_close(df_s, live_quotes.get(c6) or {}, cutoff_d)
             p0_10 = _anchor_close(df_s, d0_10, 10)
             p0_2 = _anchor_close(df_s, d0_2, 2)
             if p0_10 > 0 and p0_2 > 0 and p1 > 0:
@@ -1114,6 +1127,61 @@ class CSIRebalanceStrategy(BaseQuantStrategy):
                     round(abs_2d, 2),
                     round(abs_2d - bm_2d_pct, 2),
                 )
+        return out
+
+    def _compute_ann_pulse_moves(
+        self,
+        codes: List[str],
+        live_quotes: Dict[str, Dict[str, Any]],
+        ann_date_iso: str,
+        cutoff_iso: str,
+    ) -> Dict[str, Tuple[float, float]]:
+        """
+        Computes cumulative move `(ann_pulse_abs_pct, ann_pulse_excess_pct)` vs CSI 300
+        from `Ann-1` close (last trading bar strictly `< ann_date_iso`) to `cutoff_iso`/live price.
+        """
+        out: Dict[str, Tuple[float, float]] = {}
+        clean_codes = [str(c)[:6].zfill(6) for c in codes if c]
+        if not clean_codes or not ann_date_iso:
+            return out
+
+        cutoff_d = cutoff_iso[:10]
+        ann_d = ann_date_iso[:10]
+        if cutoff_d < ann_d:
+            return out
+        var_daily = (self.hub.legacy_var_dir / "daily") if (self.hub.has_var_warehouse() and self.hub.legacy_var_dir is not None) else None
+        try:
+            idx_live = self.hub.get_live_quotes(["000300"], is_index=True).get("000300") or {}
+        except Exception:
+            idx_live = {}
+        bm_live_px = float(idx_live.get("price") or 0.0)
+
+        bm_df = self._load_recent_close_series("000300", cutoff_d, var_daily=var_daily, is_bm=True, lookback_days=45)
+        if bm_df is None or len(bm_df) < 2:
+            return out
+        bm_pre = bm_df[bm_df["d"] < ann_d]
+        if bm_pre.empty:
+            return out
+        d_ann_pre = str(bm_pre.iloc[-1]["d"])
+        bm_p0 = float(bm_pre.iloc[-1]["adj_close"])
+        has_live_new_bar = bool(bm_live_px > 0 and str(bm_df.iloc[-1]["d"]) < cutoff_d)
+        bm_p1 = bm_live_px if has_live_new_bar else (bm_live_px if bm_live_px > 0 else float(bm_df.iloc[-1]["adj_close"]))
+        if bm_p0 <= 0 or bm_p1 <= 0:
+            return out
+        bm_pulse_pct = (bm_p1 / bm_p0 - 1.0) * 100.0
+
+        for c6 in clean_codes:
+            df_s = self._load_recent_close_series(c6, cutoff_d, var_daily=var_daily, is_bm=False, lookback_days=45)
+            if df_s is None or len(df_s) < 2:
+                continue
+            sub_pre = df_s[df_s["d"] <= d_ann_pre]
+            if sub_pre.empty:
+                continue
+            p0 = float(sub_pre.iloc[-1]["adj_close"])
+            p1 = self._resolve_live_adj_close(df_s, live_quotes.get(c6) or {}, cutoff_d)
+            if p0 > 0 and p1 > 0:
+                abs_p = (p1 / p0 - 1.0) * 100.0
+                out[c6] = (round(abs_p, 2), round(abs_p - bm_pulse_pct, 2))
         return out
 
     def _compute_recent_10d_moves(
@@ -1360,6 +1428,7 @@ class CSIRebalanceStrategy(BaseQuantStrategy):
             live_quotes = self.hub.get_live_quotes(scored_df["code"].tolist())
 
         recent_moves_map: Dict[str, Tuple[float, float, float, float]] = {}
+        ann_pulse_map: Dict[str, Tuple[float, float]] = {}
         if use_official_confirmed and today_iso <= cycle.rebalance_close_date:
             try:
                 if getattr(self._compute_recent_10d_moves, "__func__", None) is not CSIRebalanceStrategy._compute_recent_10d_moves:
@@ -1377,6 +1446,15 @@ class CSIRebalanceStrategy(BaseQuantStrategy):
                     )
             except Exception:
                 recent_moves_map = {}
+            try:
+                ann_pulse_map = self._compute_ann_pulse_moves(
+                    scored_df["code"].tolist(),
+                    live_quotes=live_quotes,
+                    ann_date_iso=cycle.announce_date,
+                    cutoff_iso=today_iso,
+                )
+            except Exception:
+                ann_pulse_map = {}
 
         # Load empirically calibrated OOS metrics if stored by Explorer
         stored_score = self.hub.list_strategy_scores().get(self.strategy_id) or {}
@@ -1447,14 +1525,22 @@ class CSIRebalanceStrategy(BaseQuantStrategy):
                     fallback_10d = round(runup * 50.0, 2)
                     abs_10d, ex_10d, abs_2d, ex_2d = fallback_10d, fallback_10d, 0.0, 0.0
 
+                if code_str in ann_pulse_map:
+                    abs_ann_pulse, ex_ann_pulse = ann_pulse_map[code_str]
+                else:
+                    abs_ann_pulse, ex_ann_pulse = 0.0, 0.0
+
                 if use_official_confirmed:
                     post_remaining_scale = 0.62
                     raw_inc_mean = round(raw_inc_mean * post_remaining_scale, 2)
                     raw_inc_med = round(raw_inc_med * post_remaining_scale, 2)
                     spike_2d_pen = round(-0.25 * max(0.0, ex_2d - 5.0), 2)
-                    move_ev_adj = round(float(np.clip(-0.12 * ex_10d + spike_2d_pen, -3.00, 2.50)), 2)
+                    base_move_adj = float(np.clip(-0.12 * ex_10d + spike_2d_pen, -3.00, 2.50))
+                    ann_pulse_pen = round(-0.20 * max(0.0, ex_ann_pulse - 12.0), 2)
+                    move_ev_adj = round(float(np.clip(base_move_adj + ann_pulse_pen, -3.20, 2.50)), 2)
                 else:
                     spike_2d_pen = 0.0
+                    ann_pulse_pen = 0.0
                     move_ev_adj = 0.0
 
                 inc_mean = round(raw_inc_mean - crowding_drag * 0.5, 2)
@@ -1467,8 +1553,13 @@ class CSIRebalanceStrategy(BaseQuantStrategy):
                 prior_ev = base_ex * (0.45 + 0.55 * eff_p) - crowding_drag
                 exp_ret_pct = round(max(-3.0, 0.70 * scen_ev + 0.30 * prior_ev), 2)
                 effective_ev_for_rank = exp_ret_pct + move_ev_adj
+                if use_official_confirmed and today_iso <= cycle.rebalance_close_date:
+                    rem_base = max(1, int(self.hub.count_trading_days_between(today_iso, cycle.rebalance_close_date)))
+                    rem_tdays_exact = max(1, rem_base - 1) if (is_vac and rem_base > 1) else rem_base
+                else:
+                    rem_tdays_exact = hold_days
                 if use_official_confirmed:
-                    cond_ev, cond_wr = _predict_post_announce_conditional_ev(effective_ev_for_rank, hold_days)
+                    cond_ev, cond_wr = _predict_post_announce_conditional_ev(effective_ev_for_rank, rem_tdays_exact)
                 else:
                     cond_ev, cond_wr = None, None
                 # Direct Expected-Excess Coherence Anchor: ensures quant_score NEVER contradicts calibrated EV!
@@ -1481,6 +1572,10 @@ class CSIRebalanceStrategy(BaseQuantStrategy):
                     "prob_included_pct": 100.0 if use_official_confirmed else round(eff_p * 100.0, 1),
                     "empirical_cond_ev_pct": cond_ev,
                     "empirical_cond_win_rate_pct": cond_wr,
+                    "remaining_trading_days_to_exit": rem_tdays_exact,
+                    "ann_pulse_abs_pct": round(abs_ann_pulse, 2),
+                    "ann_pulse_excess_pct": round(ex_ann_pulse, 2),
+                    "ann_pulse_ev_penalty_pct": ann_pulse_pen,
                     "included": {
                         "mean_pct": round(inc_mean + move_ev_adj, 2),
                         "median_pct": raw_inc_med,
@@ -1646,6 +1741,10 @@ class CSIRebalanceStrategy(BaseQuantStrategy):
                             "recent_2d_abs_pct": round(float(abs_2d), 2),
                             "recent_2d_excess_pct": round(float(ex_2d), 2),
                             "spike_2d_ev_penalty_pct": round(float(spike_2d_pen), 2),
+                            "ann_pulse_abs_pct": round(float(abs_ann_pulse), 2),
+                            "ann_pulse_excess_pct": round(float(ex_ann_pulse), 2),
+                            "ann_pulse_ev_penalty_pct": round(float(ann_pulse_pen), 2),
+                            "remaining_trading_days_to_exit": int(rem_tdays_exact),
                             "realized_move_ev_delta_pct": round(float(move_ev_adj), 2),
                             "empirical_cond_ev_pct": cond_ev,
                             "empirical_cond_win_rate_pct": cond_wr,

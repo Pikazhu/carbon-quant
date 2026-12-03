@@ -198,6 +198,10 @@ def _extract_modal_fields(rec: Optional[Dict[str, Any]], is_official_default: bo
             "recent_2d_abs_pct": 0.0,
             "recent_2d_excess_pct": 0.0,
             "spike_2d_ev_penalty_pct": 0.0,
+            "ann_pulse_abs_pct": 0.0,
+            "ann_pulse_excess_pct": 0.0,
+            "ann_pulse_ev_penalty_pct": 0.0,
+            "remaining_trading_days_to_exit": None,
             "empirical_cond_ev_pct": None,
             "empirical_cond_win_rate_pct": None,
             "realized_move_ev_delta_pct": 0.0,
@@ -228,6 +232,10 @@ def _extract_modal_fields(rec: Optional[Dict[str, Any]], is_official_default: bo
     abs2 = float(rec.get("recent_2d_abs_pct") if rec.get("recent_2d_abs_pct") is not None else (ex.get("recent_2d_abs_pct") or 0.0))
     ex2 = float(rec.get("recent_2d_excess_pct") if rec.get("recent_2d_excess_pct") is not None else (ex.get("recent_2d_excess_pct") or 0.0))
     spike2_pen = float(rec.get("spike_2d_ev_penalty_pct") if rec.get("spike_2d_ev_penalty_pct") is not None else (ex.get("spike_2d_ev_penalty_pct") or 0.0))
+    ann_pulse_abs = float(rec.get("ann_pulse_abs_pct") if rec.get("ann_pulse_abs_pct") is not None else (ex.get("ann_pulse_abs_pct") or 0.0))
+    ann_pulse_ex = float(rec.get("ann_pulse_excess_pct") if rec.get("ann_pulse_excess_pct") is not None else (ex.get("ann_pulse_excess_pct") or 0.0))
+    ann_pulse_pen = float(rec.get("ann_pulse_ev_penalty_pct") if rec.get("ann_pulse_ev_penalty_pct") is not None else (ex.get("ann_pulse_ev_penalty_pct") or 0.0))
+    rem_td_exit = rec.get("remaining_trading_days_to_exit") if rec.get("remaining_trading_days_to_exit") is not None else ex.get("remaining_trading_days_to_exit")
     cond_ev = rec.get("empirical_cond_ev_pct") if rec.get("empirical_cond_ev_pct") is not None else ex.get("empirical_cond_ev_pct")
     cond_wr = rec.get("empirical_cond_win_rate_pct") if rec.get("empirical_cond_win_rate_pct") is not None else ex.get("empirical_cond_win_rate_pct")
     move_d = float(rec.get("realized_move_ev_delta_pct") if rec.get("realized_move_ev_delta_pct") is not None else (ex.get("realized_move_ev_delta_pct") or 0.0))
@@ -237,7 +245,9 @@ def _extract_modal_fields(rec: Optional[Dict[str, Any]], is_official_default: bo
     if flow_yi > 0:
         tags.append(f"被动买盘 +{flow_yi:.1f}亿 ({fid:.2f}天均量)")
     if is_off:
-        if spike2_pen <= -0.25:
+        if ann_pulse_pen <= -0.20:
+            tags.append(f"官宣后已超额 {ann_pulse_ex:+.1f}% · 防透支下调")
+        elif spike2_pen <= -0.25:
             tags.append(f"近2日急涨 {abs2:+.1f}% · 防追高扣分")
         elif move_d >= 0.25:
             tags.append(f"近10日回踩 {ex10:+.1f}% · 赔率抬升")
@@ -255,6 +265,10 @@ def _extract_modal_fields(rec: Optional[Dict[str, Any]], is_official_default: bo
         "recent_2d_abs_pct": round(abs2, 2),
         "recent_2d_excess_pct": round(ex2, 2),
         "spike_2d_ev_penalty_pct": round(spike2_pen, 2),
+        "ann_pulse_abs_pct": round(ann_pulse_abs, 2),
+        "ann_pulse_excess_pct": round(ann_pulse_ex, 2),
+        "ann_pulse_ev_penalty_pct": round(ann_pulse_pen, 2),
+        "remaining_trading_days_to_exit": int(rem_td_exit) if rem_td_exit is not None else None,
         "empirical_cond_ev_pct": round(float(cond_ev), 2) if cond_ev is not None else None,
         "empirical_cond_win_rate_pct": round(float(cond_wr), 1) if cond_wr is not None else None,
         "realized_move_ev_delta_pct": round(move_d, 2),

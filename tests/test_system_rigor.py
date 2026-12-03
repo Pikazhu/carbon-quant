@@ -2822,6 +2822,149 @@ class TestCarbonQuantRigor(unittest.TestCase):
             self.assertIn("orthogonal_excluded_u3_count", diag_meta)
             self.assertIn("orthogonal_excluded_index_count", diag_meta)
 
+    def test_cache_freshest_superset_and_post_announce_pulse_time_decay(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import patch
+        import pandas as pd
+        from carbon_quant.data import get_data_hub
+        from carbon_quant.strategies.csi_rebalance import (
+            CSIRebalanceStrategy,
+            _predict_post_announce_conditional_ev,
+        )
+        from carbon_quant.universes.index_registry import RebalanceCycle
+
+        # 1. Recommendation cache: fresher top_k=40 wins over stale top_k=28, and upsert purges stale smaller keys
+        hub = get_data_hub()
+        mode_t = "__unit_test_fresh_superset__"
+        ck28 = hub.make_recommendation_cache_key(mode_t, "000300,000905", True, 28)
+        ck40 = hub.make_recommendation_cache_key(mode_t, "000300,000905", True, 40)
+        try:
+            hub.upsert_recommendation_cache(
+                selection_mode=mode_t,
+                indices_key="000300,000905",
+                enable_companion=True,
+                top_k=28,
+                weights_version_id="v1",
+                trigger_reason="old_28",
+                market_session="POST_CLOSE",
+                compute_ms=10.0,
+                payload={"recommendations": [{"code": "000001"}]},
+            )
+            # Backdate top_k=28 entry
+            old_iso = (datetime.now(timezone.utc) - timedelta(hours=40)).isoformat()
+            with hub._db_lock:
+                conn = hub._connect()
+                try:
+                    conn.execute("UPDATE recommendation_cache SET generated_at=? WHERE cache_key=?", (old_iso, ck28))
+                    conn.commit()
+                finally:
+                    conn.close()
+
+            # Insert fresher top_k=40 entry -> get(top_k=28) MUST return fresher top_k=40 & purge stale top_k=28!
+            hub.upsert_recommendation_cache(
+                selection_mode=mode_t,
+                indices_key="000300,000905",
+                enable_companion=True,
+                top_k=40,
+                weights_version_id="v1",
+                trigger_reason="fresh_40",
+                market_session="POST_CLOSE",
+                compute_ms=12.0,
+                payload={"recommendations": [{"code": "001399"}]},
+            )
+            hit28 = hub.get_recommendation_cache(mode_t, "000300,000905", True, 28)
+            self.assertIsNotNone(hit28)
+            assert hit28 is not None
+            self.assertEqual(hit28["trigger_reason"], "fresh_40")
+            self.assertEqual(hit28["payload"]["recommendations"][0]["code"], "001399")
+            with hub._db_lock:
+                conn = hub._connect()
+                try:
+                    left_old = conn.execute("SELECT 1 FROM recommendation_cache WHERE cache_key=?", (ck28,)).fetchone()
+                finally:
+                    conn.close()
+            self.assertIsNone(left_old)
+        finally:
+            with hub._db_lock:
+                conn = hub._connect()
+                try:
+                    conn.execute("DELETE FROM recommendation_cache WHERE cache_key IN (?, ?)", (ck28, ck40))
+                    conn.commit()
+                finally:
+                    conn.close()
+
+        # 2. Smooth monotone remaining-day calibration (exact preservation at 9, strictly decreasing 9 > 6 > 4 > 2)
+        ev9, wr9 = _predict_post_announce_conditional_ev(3.2, remaining_tdays=9)
+        ev6, _ = _predict_post_announce_conditional_ev(3.2, remaining_tdays=6)
+        ev4, _ = _predict_post_announce_conditional_ev(3.2, remaining_tdays=4)
+        ev2, _ = _predict_post_announce_conditional_ev(3.2, remaining_tdays=2)
+        self.assertGreater(ev9, ev6)
+        self.assertGreater(ev6, ev4)
+        self.assertGreater(ev4, ev2)
+        self.assertGreater(ev2, 0.0)
+        self.assertGreater(wr9, 55.0)
+        ev9_hi, _ = _predict_post_announce_conditional_ev(3.7, remaining_tdays=9)
+        self.assertGreater(ev9_hi, ev9)
+
+        # 3. Persistent ann_pulse_pen (> +12% penalized even when ex_2d < 0; <= +12% zero penalty)
+        strat = CSIRebalanceStrategy(hub=hub)
+        cyc = RebalanceCycle(
+            cycle_id="2026-12",
+            review_start="2025-11-01",
+            review_end="2026-10-31",
+            announce_date="2026-11-27",
+            rebalance_close_date="2026-12-11",
+            effective_date="2026-12-14",
+            is_announced_official=True,
+        )
+        fake_feat = pd.DataFrame([
+            {
+                "code": "688525", "market": "sh", "name": "佰维存储", "close": 146.0, "signal_price": 146.0,
+                "in_300_before": 0, "in_500_before": 0, "pass_liq_300": True, "pass_liq_500": True,
+                "rank_300": 80.0, "rank_500": 9999.0, "admc_yi": 600.0, "free_float_mcap_yi": 200.0,
+                "adv20_yi": 10.0, "adt_yi": 10.0, "adt_pct_rank": 0.9, "mcap_growth_half": 0.2,
+                "pre_runup_20d": 0.10, "buffer_dist_300": 0.6, "buffer_dist_500": -1.0,
+                "rule_add_300": 1, "rule_del_300": 0, "rule_add_500": 0,
+                "is_profitable_pit": 1, "st_recent_90d": 0, "max_consec_susp": 0,
+                "actual_add_300": 1, "actual_add_500": 0,
+            },
+            {
+                "code": "001399", "market": "sz", "name": "惠科股份", "close": 15.3, "signal_price": 15.3,
+                "in_300_before": 0, "in_500_before": 0, "pass_liq_300": True, "pass_liq_500": True,
+                "rank_300": 85.0, "rank_500": 9999.0, "admc_yi": 580.0, "free_float_mcap_yi": 180.0,
+                "adv20_yi": 9.0, "adt_yi": 9.0, "adt_pct_rank": 0.88, "mcap_growth_half": 0.1,
+                "pre_runup_20d": 0.02, "buffer_dist_300": 0.6, "buffer_dist_500": -1.0,
+                "rule_add_300": 1, "rule_del_300": 0, "rule_add_500": 0,
+                "is_profitable_pit": 1, "st_recent_90d": 0, "max_consec_susp": 0,
+                "actual_add_300": 1, "actual_add_500": 0,
+            },
+        ])
+        fake_evs = [
+            {"index_code": "000300", "action": "add", "code": "688525", "name": "佰维存储", "announce_date": "2026-11-27"},
+            {"index_code": "000300", "action": "add", "code": "001399", "name": "惠科股份", "announce_date": "2026-11-27"},
+        ]
+        fake_recent = {
+            "688525": (15.0, 13.0, -0.5, -1.0),
+            "001399": (0.0, -2.0, 0.5, 0.2),
+        }
+        fake_pulse = {
+            "688525": (20.0, 18.0),
+            "001399": (10.5, 8.5),
+        }
+        with patch.object(strat, "_get_available_cycles", return_value=[cyc]), \
+             patch.object(strat.hub, "get_official_rebalance_events", return_value=fake_evs), \
+             patch.object(strat, "build_cycle_features", return_value=fake_feat), \
+             patch.object(strat.hub, "compute_official_cross_index_flow_ledger", return_value={}), \
+             patch.object(strat.hub, "get_live_quotes", return_value={}), \
+             patch.object(strat, "_compute_recent_moves", return_value=fake_recent), \
+             patch.object(strat, "_compute_ann_pulse_moves", return_value=fake_pulse):
+            sigs = strat.generate_cycle_signals(cycle=cyc, target_indices=("000300",), entry_mode="post_announce")
+        by_s = {s.code: s for s in sigs}
+        self.assertIn("688525", by_s)
+        self.assertIn("001399", by_s)
+        self.assertAlmostEqual(float(by_s["688525"].extra["ann_pulse_ev_penalty_pct"]), -1.20, places=2)
+        self.assertAlmostEqual(float(by_s["001399"].extra["ann_pulse_ev_penalty_pct"]), 0.0, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

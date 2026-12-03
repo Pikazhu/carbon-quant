@@ -346,7 +346,7 @@ class STAR50ChiNextRebalanceStrategy(BaseQuantStrategy):
                         )
                     )
                 else:
-                    twowave_note = "创业板指两波段优解(16期实证WR 81.2%, t=+3.73, NVA_O6=+1.46%)：冲高超额≥+6%可先止盈，E-3前回踩≥3%接回持至E-0"
+                    twowave_note = "创业板指调样收割指引：被动买盘集中在E-2~E-0，若提前放量急涨较多可于E-2~E-1分批锁定利润，不做盘中频繁做T以防踏空主升段"
                     if is_official and fid >= 0.85 and runup <= 0.08:
                         harvest_mode = "E0_CLOSING_AUCTION_SNIPE"
                         exit_d = reb_d

@@ -166,6 +166,27 @@ class CSI1000RebalanceFlowStrategy(BaseQuantStrategy):
         if is_official:
             quotes = self.hub.get_live_quotes(official_codes)
             basic_map = self.hub.get_var_stock_basic().set_index("code6")["name"].to_dict() if self.hub.has_var_warehouse() else {}
+            var_daily = (self.hub.legacy_var_dir / "daily") if (self.hub.has_var_warehouse() and self.hub.legacy_var_dir is not None) else None
+            bm_pulse_1k = 0.0
+            d_ann_pre_1k = ""
+            if var_daily is not None and cutoff >= ann_date:
+                try:
+                    bm_fp = var_daily / "000852.SH.parquet"
+                    if bm_fp.exists():
+                        bdf = pd.read_parquet(bm_fp, columns=["date", "close", "preclose"])
+                        bdf["d"] = pd.to_datetime(bdf["date"]).dt.strftime("%Y-%m-%d")
+                        bdf = bdf[bdf["d"] <= cutoff].sort_values("d").drop_duplicates("d")
+                        b_pre = bdf[bdf["d"] < ann_date]
+                        if not b_pre.empty and not bdf.empty:
+                            d_ann_pre_1k = str(b_pre.iloc[-1]["d"])
+                            bm_p0 = float(b_pre.iloc[-1]["close"] or 0.0)
+                            bm_q = self.hub.get_live_quotes(["000852"], is_index=True).get("000852") or {}
+                            bm_p1 = float(bm_q.get("price") or bdf.iloc[-1]["close"] or 0.0)
+                            if bm_p0 > 0 and bm_p1 > 0:
+                                bm_pulse_1k = (bm_p1 / bm_p0 - 1.0) * 100.0
+                except Exception:
+                    d_ann_pre_1k = ""
+
             for c6 in official_codes:
                 q = quotes.get(c6) or {}
                 px = float(q.get("price") or q.get("last_close") or 0.0)
@@ -182,6 +203,36 @@ class CSI1000RebalanceFlowStrategy(BaseQuantStrategy):
                 if cx:
                     flow_yi = float(cx["net_passive_flow_yi"])
                     flow_days = float(cx["flow_impact_days"])
+                ex_ann_pulse = float(q.get("change_pct") or q.get("pct_chg") or 0.0)
+                if var_daily is not None and d_ann_pre_1k:
+                    try:
+                        mkt_s = "SH" if c6.startswith(("6", "5")) else "SZ"
+                        sfp = var_daily / f"{c6}.{mkt_s}.parquet"
+                        if sfp.exists():
+                            sdf = pd.read_parquet(sfp, columns=["date", "close", "preclose"])
+                            sdf["d"] = pd.to_datetime(sdf["date"]).dt.strftime("%Y-%m-%d")
+                            sdf = sdf[sdf["d"] <= cutoff].sort_values("d").drop_duplicates("d")
+                            if not sdf.empty:
+                                pc_s = pd.to_numeric(sdf["preclose"], errors="coerce").fillna(0.0).values
+                                cl_s = pd.to_numeric(sdf["close"], errors="coerce").fillna(0.0).values
+                                dr_s = np.where((pc_s > 0) & (cl_s > 0), cl_s / pc_s - 1.0, 0.0)
+                                tri_s = np.cumprod(1.0 + np.clip(dr_s, -0.5, 2.0))
+                                sdf["adj_c"] = tri_s * (float(cl_s[-1]) / max(float(tri_s[-1]), 1e-9))
+                                s_pre = sdf[sdf["d"] <= d_ann_pre_1k]
+                                if not s_pre.empty:
+                                    sp0 = float(s_pre.iloc[-1]["adj_c"])
+                                    lp_q = float(q.get("price") or 0.0)
+                                    lprev_q = float(q.get("last_close") or 0.0)
+                                    if lp_q > 0 and lprev_q > 0 and str(sdf.iloc[-1]["d"]) < cutoff:
+                                        sp1 = float(sdf.iloc[-1]["adj_c"]) * (lp_q / lprev_q)
+                                    elif lp_q > 0:
+                                        sp1 = lp_q
+                                    else:
+                                        sp1 = float(sdf.iloc[-1]["adj_c"])
+                                    if sp0 > 0 and sp1 > 0:
+                                        ex_ann_pulse = round(((sp1 / sp0 - 1.0) * 100.0) - bm_pulse_1k, 2)
+                    except Exception:
+                        pass
                 rows.append(
                     {
                         "code": c6,
@@ -192,7 +243,8 @@ class CSI1000RebalanceFlowStrategy(BaseQuantStrategy):
                         "est_w": est_w,
                         "flow_yi": flow_yi,
                         "flow_days": flow_days,
-                        "pre_runup": float(q.get("change_pct") or q.get("pct_chg") or 0.0),
+                        "pre_runup": ex_ann_pulse,
+                        "ann_pulse_excess_pct": round(ex_ann_pulse, 2),
                         "prob": 1.0,
                         "cross_index_events": list(cx.get("events") or []) if cx else [],
                         "cross_index_flow_summary": str(cx.get("flow_summary_text") or "") if cx else "",
@@ -252,8 +304,10 @@ class CSI1000RebalanceFlowStrategy(BaseQuantStrategy):
 
         out: List[StrategySignal] = []
         for r in df_c.to_dict("records"):
-            # Pre-announce expected return discounted by honest inclusion probability; post-announce = full empirical!
-            eff_exp = round(base_ex if is_official else max(0.55, base_ex * float(r["prob"])), 2)
+            # Pre-announce expected return discounted by honest inclusion probability; post-announce = full empirical minus over-pulse guard!
+            ann_pulse_ex = float(r.get("ann_pulse_excess_pct") or 0.0) if is_official else 0.0
+            ann_pulse_pen = round(-0.18 * max(0.0, ann_pulse_ex - 12.0), 2) if is_official else 0.0
+            eff_exp = round(max(0.40, base_ex + ann_pulse_pen) if is_official else max(0.55, base_ex * float(r["prob"])), 2)
             eff_hold = hold_d if is_official else max(hold_d, 10)
             cap_ann = round(((1.0 + eff_exp / 100.0) ** (252.0 / max(eff_hold, 3)) - 1.0) * 100.0, 2)
             direction = ("BUY" if float(r["quant_score"]) >= 66.0 else "WATCH") if is_official else "WATCH"
@@ -318,6 +372,8 @@ class CSI1000RebalanceFlowStrategy(BaseQuantStrategy):
                         "empirical_win_rate_pct": wr_est,
                         "empirical_worst_period_pct": worst_est,
                         "empirical_t_stat": t_est,
+                        "ann_pulse_excess_pct": round(ann_pulse_ex, 2),
+                        "ann_pulse_ev_penalty_pct": ann_pulse_pen,
                     },
                 )
             )

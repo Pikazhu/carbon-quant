@@ -672,6 +672,9 @@ function renderV2Orders(os) {
         .join('');
       const urgentCatchup = shouldShowInlineCatchup(h.catchup_advice) ? h.catchup_advice : '';
       const reasonMain = urgentCatchup || h.plain_tag || h.reason || h.strategy_label || '';
+      const hasCondEv = h.is_official_confirmed && h.empirical_cond_ev_pct !== null && h.empirical_cond_ev_pct !== undefined;
+      const condWinTxt = h.empirical_cond_win_rate_pct ? ` · 胜率 ${Number(h.empirical_cond_win_rate_pct).toFixed(0)}%` : winTxt;
+      const remWinDays = h.remaining_trading_days_to_exit ?? h.remaining_trading_days ?? '--';
       return buildMobileDecisionCard({
         tone: 'hold',
         code: h.code,
@@ -688,9 +691,13 @@ function renderV2Orders(os) {
         leftLabel: '剩余时间与退出日',
         leftValueHtml: _esc(remTd),
         leftSub: `计划退出 ${_esc(h.planned_exit_date || '--')}`,
-        rightLabel: '剩余期望与实证区间',
-        rightValueHtml: `期望 ${fmtSigned(h.expected_return_pct)}${winTxt}`,
-        rightSub: `区间 ${_esc(h.return_interval_label || '-6.0% ~ +12.0%')}`,
+        rightLabel: hasCondEv ? '剩余窗口实证期望' : '剩余期望与实证区间',
+        rightValueHtml: hasCondEv
+          ? `剩${_esc(remWinDays)}日期望 ${fmtSigned(h.empirical_cond_ev_pct)}${condWinTxt}`
+          : `期望 ${fmtSigned(h.expected_return_pct)}${winTxt}`,
+        rightSub: hasCondEv
+          ? `折15日口径 ${fmtSigned(h.expected_return_pct)} · 区间 ${_esc(h.return_interval_label || '-6.0% ~ +12.0%')}`
+          : `区间 ${_esc(h.return_interval_label || '-6.0% ~ +12.0%')}`,
         warnTagsHtml: warnTags,
         reasonText: reasonMain,
         detailOnClick: `openV2DetailModal('hold', ${idx})`,
@@ -724,6 +731,9 @@ function renderV2Orders(os) {
           const inlineCatchup = shouldShowInlineCatchup(h.catchup_advice)
             ? `<div class="cell-sub" style="color:var(--warn-ink);">${_esc(h.catchup_advice)}</div>`
             : '';
+          const hasCondEv = h.is_official_confirmed && h.empirical_cond_ev_pct !== null && h.empirical_cond_ev_pct !== undefined;
+          const condWinTxt = h.empirical_cond_win_rate_pct ? ` · 胜率 ${Number(h.empirical_cond_win_rate_pct).toFixed(0)}%` : winTxt;
+          const remWinDays = h.remaining_trading_days_to_exit ?? h.remaining_trading_days ?? '--';
           return `<tr>
             <td>
               <div class="cell-main">${_esc(h.code)} ${_esc(h.name)}${riskHtml}</div>
@@ -749,8 +759,11 @@ function renderV2Orders(os) {
               <div class="cell-sub">计划退出：${_esc(h.planned_exit_date || '--')}</div>
             </td>
             <td class="tnum">
-              <div>剩余期望 ${fmtSigned(h.expected_return_pct)} (占资年化 ${ann >= 0 ? '+' : ''}${ann.toFixed(0)}%)</div>
-              <div class="cell-sub">区间 ${_esc(h.return_interval_label || '-6.0% ~ +12.0%')}${winTxt}</div>
+              ${hasCondEv
+                ? `<div>剩${_esc(remWinDays)}日实证期望 <strong>${fmtSigned(h.empirical_cond_ev_pct)}</strong>${condWinTxt}</div>
+                   <div class="cell-sub">折15日评分口径 ${fmtSigned(h.expected_return_pct)} · 区间 ${_esc(h.return_interval_label || '-6.0% ~ +12.0%')}</div>`
+                : `<div>剩余期望 ${fmtSigned(h.expected_return_pct)} (占资年化 ${ann >= 0 ? '+' : ''}${ann.toFixed(0)}%)</div>
+                   <div class="cell-sub">区间 ${_esc(h.return_interval_label || '-6.0% ~ +12.0%')}${winTxt}</div>`}
             </td>
             <td><button type="button" class="text-action" onclick="openV2DetailModal('hold', ${idx})">查看依据</button></td>
           </tr>`;
@@ -1576,8 +1589,9 @@ function renderV2RecommendationsTable() {
     const empStats = r.empirical_stats || {};
     const wrVal = r.empirical_cond_win_rate_pct ?? ex.empirical_cond_win_rate_pct ?? sf.empirical_cond_win_rate_pct ?? sf.win_rate_pct ?? empStats.win_rate_pct ?? 58;
     const condEv = r.empirical_cond_ev_pct ?? ex.empirical_cond_ev_pct ?? sf.empirical_cond_ev_pct;
+    const remWinD = r.remaining_trading_days_to_exit ?? ex.remaining_trading_days_to_exit ?? sf.remaining_trading_days_to_exit ?? (sp.holding_days || r.expected_holding_days || '--');
     const winLine = (isOffRow && condEv !== null && condEv !== undefined)
-      ? `<div class="cell-sub tnum">同态后验 ${fmtSigned(condEv)} · 胜率 ${Number(wrVal).toFixed(0)}%</div>`
+      ? `<div class="cell-sub tnum">剩${_esc(remWinD)}日实证期望 ${fmtSigned(condEv)} · 胜率 ${Number(wrVal).toFixed(0)}%</div>`
       : `<div class="cell-sub tnum">历史胜率 ${Number(wrVal).toFixed(0)}%</div>`;
 
     const hasFlow = Math.abs(Number(r.net_passive_flow_yi || 0)) >= 0.01 || Number(r.flow_impact_days || 0) >= 0.01;
@@ -2289,6 +2303,10 @@ function openV2RecModal(idx) {
     recent_2d_abs_pct: r.recent_2d_abs_pct ?? ex.recent_2d_abs_pct ?? 0,
     recent_2d_excess_pct: r.recent_2d_excess_pct ?? ex.recent_2d_excess_pct ?? 0,
     spike_2d_ev_penalty_pct: r.spike_2d_ev_penalty_pct ?? ex.spike_2d_ev_penalty_pct ?? 0,
+    ann_pulse_abs_pct: r.ann_pulse_abs_pct ?? ex.ann_pulse_abs_pct ?? sf.ann_pulse_abs_pct ?? 0,
+    ann_pulse_excess_pct: r.ann_pulse_excess_pct ?? ex.ann_pulse_excess_pct ?? sf.ann_pulse_excess_pct ?? 0,
+    ann_pulse_ev_penalty_pct: r.ann_pulse_ev_penalty_pct ?? ex.ann_pulse_ev_penalty_pct ?? sf.ann_pulse_ev_penalty_pct ?? 0,
+    remaining_trading_days_to_exit: r.remaining_trading_days_to_exit ?? ex.remaining_trading_days_to_exit ?? sf.remaining_trading_days_to_exit ?? null,
     empirical_cond_ev_pct: r.empirical_cond_ev_pct ?? ex.empirical_cond_ev_pct ?? sf.empirical_cond_ev_pct ?? null,
     empirical_cond_win_rate_pct: r.empirical_cond_win_rate_pct ?? ex.empirical_cond_win_rate_pct ?? sf.empirical_cond_win_rate_pct ?? null,
     is_official_confirmed: Boolean(r.is_official_confirmed || ex.is_official_announced),
@@ -2309,8 +2327,12 @@ function renderV2BreakdownModal(item) {
 
   const condEvVal = item.empirical_cond_ev_pct;
   const condWrVal = item.empirical_cond_win_rate_pct;
+  const remWinModal = item.remaining_trading_days_to_exit ?? item.remaining_trading_days ?? '--';
+  const annPulseNote = (item.is_official_confirmed && item.ann_pulse_excess_pct !== undefined && item.ann_pulse_excess_pct !== null)
+    ? ` · 官宣以来累计超额 ${fmtSigned(item.ann_pulse_excess_pct)}`
+    : '';
   const condRowHtml = (condEvVal !== null && condEvVal !== undefined)
-    ? `<div class="kv-row"><div><div><strong>17期同状态实证后验预测</strong></div><div class="cell-sub">按17个历史周期 2,015 样本单调保序回归校准（剔除基准乐观偏差）</div></div><strong>${fmtSigned(condEvVal)} (后验胜率 ${Number(condWrVal || 50).toFixed(1)}%)</strong></div>`
+    ? `<div class="kv-row"><div><div><strong>剩余窗口实证校准期望（17期保序回归）</strong></div><div class="cell-sub">按剩余 ${_esc(remWinModal)} 交易日及17个历史周期单调保序回归校准（剔除基准乐观偏差${_esc(annPulseNote)}）</div></div><strong>${fmtSigned(condEvVal)} (校准胜率 ${Number(condWrVal || 50).toFixed(1)}%)</strong></div>`
     : '';
   const ccy = _ccySymbol(item);
   const hasEntryPx = item.entry_price !== undefined && item.entry_price !== null && Number(item.entry_price) > 0;

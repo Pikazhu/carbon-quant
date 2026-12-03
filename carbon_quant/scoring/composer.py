@@ -891,6 +891,10 @@ class MultiStrategyComposer:
             ex2_pct = float(prim_extra.get("recent_2d_excess_pct") or 0.0)
             abs2_pct = float(prim_extra.get("recent_2d_abs_pct") or 0.0)
             spike_2d_pen = float(prim_extra.get("spike_2d_ev_penalty_pct") or 0.0)
+            ann_pulse_abs_pct = float(prim_extra.get("ann_pulse_abs_pct") or 0.0)
+            ann_pulse_ex_pct = float(prim_extra.get("ann_pulse_excess_pct") or 0.0)
+            ann_pulse_pen = float(prim_extra.get("ann_pulse_ev_penalty_pct") or 0.0)
+            rem_tdays_exact = prim_extra.get("remaining_trading_days_to_exit")
 
             base_ev_pct = round(float(primary.expected_return_pct), 2)
             # Risk guard: NEVER award a pullback odds bonus when risk/minefield penalty >= 4.0!
@@ -926,18 +930,21 @@ class MultiStrategyComposer:
                 }
             ]
             if is_official_conf or abs(move_ev_delta_pct) >= 0.01 or (raw_move_delta > 0 and risk_pen >= 4.0):
+                ann_pulse_seg = f"；官宣以来累计超额 {ann_pulse_ex_pct:+.1f}% (涨幅{ann_pulse_abs_pct:+.1f}%)" if is_official_conf else ""
                 if raw_move_delta > 0 and risk_pen >= 4.0:
-                    move_detail = f"近10日虽回踩 {ex10_pct:+.1f}%，但存在风控扣分(-{risk_pen:.1f})，安全起见不给回踩加分"
+                    move_detail = f"近10日虽回踩 {ex10_pct:+.1f}%{ann_pulse_seg}，但存在风控扣分(-{risk_pen:.1f})，安全起见不给回踩加分"
+                elif ann_pulse_pen <= -0.05 and move_ev_delta_pct < -0.01:
+                    move_detail = f"官宣以来累计超额 {ann_pulse_ex_pct:+.1f}% (涨幅{ann_pulse_abs_pct:+.1f}%) 触发防透支扣减 {ann_pulse_pen:+.2f}%；近10日超额 {ex10_pct:+.1f}%{f'、近2日急涨扣 {spike_2d_pen:+.2f}%' if spike_2d_pen <= -0.05 else ''}，下调剩余期望"
                 elif move_ev_delta_pct < -0.01 and spike_2d_pen <= -0.05:
-                    move_detail = f"近2日急涨 {abs2_pct:+.1f}%(超额{ex2_pct:+.1f}%)触发防追高扣分 {spike_2d_pen:+.2f}%；近10日相对沪深300 {ex10_pct:+.1f}%(涨跌{abs10_pct:+.1f}%)，按17期实证下调剩余期望"
+                    move_detail = f"近2日急涨 {abs2_pct:+.1f}%(超额{ex2_pct:+.1f}%)触发防追高扣分 {spike_2d_pen:+.2f}%；近10日相对沪深300 {ex10_pct:+.1f}%(涨跌{abs10_pct:+.1f}%){ann_pulse_seg}，按17期实证下调剩余期望"
                 elif move_ev_delta_pct < -0.01:
-                    move_detail = f"近10日相对沪深300已涨 {ex10_pct:+.1f}%（涨跌 {abs10_pct:+.1f}%），部分收益已兑现，按17期实证适当下调剩余期望"
+                    move_detail = f"近10日相对沪深300已涨 {ex10_pct:+.1f}%（涨跌 {abs10_pct:+.1f}%）{ann_pulse_seg}，部分收益已兑现，按17期实证适当下调剩余期望"
                 elif move_ev_delta_pct > 0.01 and spike_2d_pen <= -0.05:
-                    move_detail = f"近10日相对沪深300回踩 {ex10_pct:+.1f}%，但近2日急涨 {abs2_pct:+.1f}%(超额{ex2_pct:+.1f}%)已扣减防追高分 {spike_2d_pen:+.2f}%"
+                    move_detail = f"近10日相对沪深300回踩 {ex10_pct:+.1f}%{ann_pulse_seg}，但近2日急涨 {abs2_pct:+.1f}%(超额{ex2_pct:+.1f}%)已扣减防追高分 {spike_2d_pen:+.2f}%"
                 elif move_ev_delta_pct > 0.01:
-                    move_detail = f"近10日相对沪深300回踩 {ex10_pct:+.1f}%（涨跌 {abs10_pct:+.1f}%），无雷前提下剩余赔率抬升（17期回踩股后段胜率61%~69%）"
+                    move_detail = f"近10日相对沪深300回踩 {ex10_pct:+.1f}%（涨跌 {abs10_pct:+.1f}%）{ann_pulse_seg}，无雷前提下剩余赔率抬升（17期回踩股后段胜率61%~69%）"
                 else:
-                    move_detail = f"近10日相对沪深300涨跌 {ex10_pct:+.1f}%（涨跌 {abs10_pct:+.1f}%），处于中性区间"
+                    move_detail = f"近10日相对沪深300涨跌 {ex10_pct:+.1f}%（涨跌 {abs10_pct:+.1f}%）{ann_pulse_seg}，处于中性区间"
                 ev_breakdown.append(
                     {
                         "key": "realized_move_odds",
@@ -1160,6 +1167,10 @@ class MultiStrategyComposer:
                     "recent_2d_abs_pct": round(abs2_pct, 2),
                     "recent_2d_excess_pct": round(ex2_pct, 2),
                     "spike_2d_ev_penalty_pct": round(spike_2d_pen, 2),
+                    "ann_pulse_abs_pct": round(ann_pulse_abs_pct, 2),
+                    "ann_pulse_excess_pct": round(ann_pulse_ex_pct, 2),
+                    "ann_pulse_ev_penalty_pct": round(ann_pulse_pen, 2),
+                    "remaining_trading_days_to_exit": int(rem_tdays_exact) if rem_tdays_exact is not None else None,
                     "empirical_cond_ev_pct": cond_ev,
                     "empirical_cond_win_rate_pct": cond_wr,
                     "is_official_confirmed": is_official_conf,
