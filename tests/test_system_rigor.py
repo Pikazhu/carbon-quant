@@ -1680,8 +1680,14 @@ class TestCarbonQuantRigor(unittest.TestCase):
 
         web_dir = Path(__file__).resolve().parents[1] / "carbon_quant" / "web"
         v2_css = (web_dir / "v2.css").read_text(encoding="utf-8")
+        v2_js = (web_dir / "v2.js").read_text(encoding="utf-8")
         self.assertNotIn("transition: all", v2_css)
         self.assertIn("prefers-reduced-motion", v2_css)
+        self.assertIn(".m-card", v2_css)
+        self.assertIn("max-width: 768px", v2_css)
+        self.assertIn("buildMobileDecisionCard", v2_js)
+        for card_id in ("v2IdxSignalsCards", "v2HkCandidatesCards", "v2U3BuyCards", "v2IpoCandidatesCards"):
+            self.assertIn(card_id, r_root.text)
 
     def test_csi_held_real_breakdown_largecap_isolation_and_post_announce_swap(self):
         from datetime import datetime, timedelta, timezone

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>CarbonQuant | 量化决策工作台</title>
-  <link rel="stylesheet" href="/static/v2.css?v=20261202v3" />
+  <link rel="stylesheet" href="/static/v2.css?v=20261202v4" />
 </head>
 <body>
   <header class="masthead" id="v2Masthead">
@@ -43,7 +43,10 @@
       <section class="editorial-sec">
         <div class="sec-head">
           <div>
-            <h2 class="sec-h2">今日执行指令与当前持仓</h2>
+            <div class="sec-title-row">
+              <h2 class="sec-h2">今日执行指令与当前持仓</h2>
+              <span class="basis-pill">全站统一期望口径</span>
+            </div>
             <p class="sec-sub" id="v2OrdersMeta">单期操作控制在 2 分钟内完成，每条标的均附全站统一评分、买卖窗口与大概率收益区间。</p>
           </div>
           <div class="inline-controls">
@@ -236,7 +239,7 @@
         <div id="v2RecStrategyPills" class="strategy-pill-bar"></div>
         <div id="v2RecFilterBanner"></div>
         <div class="paper-sheet">
-          <div class="table-scroll">
+          <div class="table-scroll desk-only">
             <table>
               <thead>
                 <tr>
@@ -255,6 +258,7 @@
               </tbody>
             </table>
           </div>
+          <div class="m-card-list mob-only" id="v2IdxSignalsCards"><p class="empty-note">正在加载候选评分榜...</p></div>
         </div>
       </section>
 
@@ -277,7 +281,7 @@
         <div class="flow-grid">
           <div class="paper-sheet">
             <h3 class="block-h3">跨指数净流入 Top 15</h3>
-            <div class="table-scroll">
+            <div class="table-scroll compact-scroll">
               <table>
                 <thead>
                   <tr><th>股票</th><th>净流入</th><th>冲击天数</th><th>指数明细</th></tr>
@@ -290,7 +294,7 @@
           </div>
           <div class="paper-sheet">
             <h3 class="block-h3">跨指数净流出 Top 15</h3>
-            <div class="table-scroll">
+            <div class="table-scroll compact-scroll">
               <table>
                 <thead>
                   <tr><th>股票</th><th>净流出</th><th>冲击天数</th><th>指数明细</th></tr>
@@ -321,7 +325,7 @@
 
         <div class="paper-sheet">
           <h3 class="block-h3" style="margin-bottom:8px;">港股通季检候选与 8% 上限重置监控</h3>
-          <div class="table-scroll">
+          <div class="table-scroll desk-only">
             <table>
               <thead>
                 <tr>
@@ -338,6 +342,7 @@
               </tbody>
             </table>
           </div>
+          <div class="m-card-list mob-only" id="v2HkCandidatesCards"><p class="empty-note">正在加载港股通季检与调权雷达...</p></div>
         </div>
 
         <div id="v2HkAvoidBox" style="margin-top:12px;"></div>
@@ -450,7 +455,10 @@
       <section class="editorial-sec">
         <div class="sec-head">
           <div>
-            <h2 class="sec-h2" id="v2U3BuyTitle">本期精选买入清单</h2>
+            <div class="sec-title-row">
+              <h2 class="sec-h2" id="v2U3BuyTitle">本期精选买入清单</h2>
+              <span class="basis-pill">全站统一期望口径</span>
+            </div>
             <p class="sec-sub" id="v2U3BuySub">加载中...</p>
           </div>
           <div class="inline-controls">
@@ -466,7 +474,7 @@
           </div>
         </div>
         <div class="paper-sheet">
-          <div class="table-scroll">
+          <div class="table-scroll desk-only">
             <table>
               <thead>
                 <tr>
@@ -484,6 +492,7 @@
               </tbody>
             </table>
           </div>
+          <div class="m-card-list mob-only" id="v2U3BuyCards"><p class="empty-note">正在加载全天候精选标的...</p></div>
         </div>
       </section>
 
@@ -495,7 +504,7 @@
           </div>
         </div>
         <div class="paper-sheet">
-          <div class="table-scroll">
+          <div class="table-scroll desk-only">
             <table>
               <thead>
                 <tr><th>顺位</th><th>股票与行业</th><th>量化综合评分</th><th>现价与限价</th><th>目标参考</th><th>10 日预期与区间</th><th>看点与风险提示</th></tr>
@@ -505,6 +514,7 @@
               </tbody>
             </table>
           </div>
+          <div class="m-card-list mob-only" id="v2U3ReserveCards"><p class="empty-note">加载中...</p></div>
         </div>
       </section>
     </section>
@@ -533,7 +543,7 @@
           </div>
         </div>
         <div class="paper-sheet">
-          <div class="table-scroll">
+          <div class="table-scroll desk-only">
             <table>
               <thead>
                 <tr>
@@ -550,6 +560,7 @@
               </tbody>
             </table>
           </div>
+          <div class="m-card-list mob-only" id="v2IpoCandidatesCards"><p class="empty-note">正在扫描注册制新股与次新池...</p></div>
         </div>
       </section>
 
@@ -561,7 +572,7 @@
           </div>
         </div>
         <div class="paper-sheet">
-          <div class="table-scroll">
+          <div class="table-scroll desk-only">
             <table>
               <thead>
                 <tr>
@@ -578,6 +589,7 @@
               </tbody>
             </table>
           </div>
+          <div class="m-card-list mob-only" id="v2IpoUnlockCards"><p class="empty-note">正在读取首发机构配售解禁排期...</p></div>
         </div>
       </section>
 
@@ -736,6 +748,6 @@
     </div>
   </div>
 
-  <script src="/static/v2.js?v=20261202v3"></script>
+  <script src="/static/v2.js?v=20261202v4"></script>
 </body>
 </html>
